@@ -1,4 +1,5 @@
 import os
+import re
 from dotenv import load_dotenv
 
 # Ensure variables in .env override any system environment variables (to bypass corrupted tokens in memory)
@@ -342,6 +343,10 @@ HVA_BLOCKLIST = [
 
 # Twitter Client Settings
 TWITTER_PROXY = os.getenv("TWITTER_PROXY") # Single proxy fallback
+# Preferred deployment option: a newline/comma-separated secret containing
+# host:port:user:password entries or complete proxy URLs. When set, it replaces
+# proxies.txt entirely so stale provider endpoints cannot remain in the pool.
+TWITTER_PROXIES = (os.getenv("TWITTER_PROXIES") or "").strip()
 
 # OpenAI / xAI (Grok) Configuration
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
@@ -946,8 +951,33 @@ def _proxy_url_from_parts(host, port, user, pw):
     return f"http://{user}:{pw}@{host}:{port}"
 
 
+def _parse_proxy_entries(raw: str, *, source: str) -> list[str]:
+    """Parse secret proxy entries without ever printing credentials."""
+    proxies: list[str] = []
+    entries = re.split(r"[\r\n,;]+", raw or "")
+    for line_num, value in enumerate(entries, 1):
+        value = value.strip().rstrip("\\").strip()
+        if not value or value.startswith("#"):
+            continue
+        if "://" in value:
+            proxies.append(value.rstrip("/"))
+            continue
+        parts = value.split(":", 3)
+        if len(parts) == 4 and all(part.strip() for part in parts):
+            host, port, user, pw = parts
+            proxies.append(_proxy_url_from_parts(host.strip(), port.strip(), user.strip(), pw))
+        elif len(parts) == 2 and all(part.strip() for part in parts):
+            proxies.append(f"http://{parts[0].strip()}:{parts[1].strip()}")
+        else:
+            print(f"[PROXY] skipped invalid {source} entry {line_num}")
+    return list(dict.fromkeys(proxies))
+
+
 def get_proxies():
-    """Load proxies from proxies.txt and format them for twikit."""
+    """Load proxies from a Render secret variable or secret file."""
+    if TWITTER_PROXIES:
+        return _parse_proxy_entries(TWITTER_PROXIES, source="TWITTER_PROXIES")
+
     proxies = []
     from app_paths import DATA_DIR, BASE_DIR, ensure_dirs
 
@@ -961,24 +991,7 @@ def get_proxies():
     proxy_file = next((p for p in _candidates if os.path.exists(p)), None)
     if proxy_file and os.path.exists(proxy_file):
         with open(proxy_file, "r", encoding="utf-8-sig") as f:
-            for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                # host:port:user:password — use max 3 splits so passwords may contain ':'
-                parts = line.split(":", 3)
-                if len(parts) == 4:
-                    host, port, user, pw = parts
-                    proxies.append(_proxy_url_from_parts(host.strip(), port.strip(), user, pw))
-                elif len(parts) == 2:
-                    host, port = parts[0].strip(), parts[1].strip()
-                    proxies.append(f"http://{host}:{port}")
-                    print(
-                        f"⚠️ proxies.txt line {line_num}: host:port only (no user/password). "
-                        "Decodo usually needs host:port:user:pass — sessions may fail."
-                    )
-                else:
-                    print(f"⚠️ proxies.txt line {line_num}: skipped (expected host:port:user:pass or host:port).")
+            proxies.extend(_parse_proxy_entries(f.read(), source="proxies.txt"))
 
     # Optional single proxy from .env (normalize trailing slash)
     env_proxy = (TWITTER_PROXY or "").strip().rstrip("/")
