@@ -419,6 +419,28 @@ def _channel_id() -> int:
     return int(os.getenv("TWEET_WATCHER_CHANNEL_ID", "0") or "0")
 
 
+def _missing_post_permissions(channel: discord.abc.GuildChannel) -> List[str]:
+    """Return Discord permissions required for TweetWatcher alert cards."""
+    guild = getattr(channel, "guild", None)
+    member = getattr(guild, "me", None) if guild else None
+    if member is None or not hasattr(channel, "permissions_for"):
+        return []
+    permissions = channel.permissions_for(member)
+    required = (
+        ("view_channel", "View Channel"),
+        ("send_messages", "Send Messages"),
+        ("embed_links", "Embed Links"),
+    )
+    return [label for attribute, label in required if not getattr(permissions, attribute, False)]
+
+
+def _channel_permission_error(channel, missing: List[str]) -> str:
+    channel_id = getattr(channel, "id", _channel_id())
+    channel_name = getattr(channel, "name", None)
+    target = f"#{channel_name} (`{channel_id}`)" if channel_name else f"channel `{channel_id}`"
+    return f"Cannot post TweetWatcher alerts to {target}. Missing bot permissions: {', '.join(missing)}."
+
+
 def _role_id() -> int:
     return int(os.getenv("TWEET_WATCHER_ROLE_ID", "0") or "0")
 
@@ -764,6 +786,11 @@ async def check_watched_accounts(
                 print(f"[X] watcher cycle skipped | channel={ch_id} unavailable: {e}")
                 return 0
 
+    missing_permissions = _missing_post_permissions(channel)
+    if missing_permissions:
+        print(f"[X] watcher cycle skipped | {_channel_permission_error(channel, missing_permissions)}")
+        return 0
+
     watched = database.list_tweet_watcher_handles()
     _log(f"[TweetWatcher] Watching {len(watched)} account(s): {[w['handle'] for w in watched]}", verbose=True)
     if not watched:
@@ -978,6 +1005,10 @@ async def post_latest_for_handle(
             except Exception as e:
                 return False, f"Cannot access TweetWatcher channel {ch_id}: {e}"
 
+    missing_permissions = _missing_post_permissions(channel)
+    if missing_permissions:
+        return False, _channel_permission_error(channel, missing_permissions)
+
     h = (handle or "").strip().lstrip("@").lower()
     if not h:
         watched = database.list_tweet_watcher_handles()
@@ -1035,14 +1066,20 @@ async def post_latest_for_handle(
     view = _build_engage_view(tweet_url)
     content = f"TweetWatcher: latest fetched post/RT for `@{h}`"
 
-    if hasattr(bot, "safe_send"):
-        sent = await bot.safe_send(channel, content=content, embeds=embeds, view=view)
-        for continuation in _text_continuations(latest):
-            await bot.safe_send(channel, content=continuation)
-    else:
-        sent = await channel.send(content=content, embeds=embeds, view=view)
-        for continuation in _text_continuations(latest):
-            await channel.send(content=continuation)
+    try:
+        if hasattr(bot, "safe_send"):
+            sent = await bot.safe_send(channel, content=content, embeds=embeds, view=view)
+            for continuation in _text_continuations(latest):
+                await bot.safe_send(channel, content=continuation)
+        else:
+            sent = await channel.send(content=content, embeds=embeds, view=view)
+            for continuation in _text_continuations(latest):
+                await channel.send(content=continuation)
+    except discord.Forbidden:
+        return False, _channel_permission_error(
+            channel,
+            _missing_post_permissions(channel) or ["Send Messages and/or Embed Links"],
+        )
 
     tid = _tweet_id(latest)
     # Without this, the Engage/Claim buttons on a test-posted message would
