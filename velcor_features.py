@@ -18,7 +18,6 @@ from collections import defaultdict
 from pathlib import Path
 
 import config
-import holder_welcome_store
 from app_paths import DATA_DIR, BASE_DIR, ensure_dirs
 
 # ── Ensure data directory exists ────────────────────────────────────────────
@@ -35,22 +34,6 @@ AUTO_ROLE_ID = getattr(config, "VELCOR_AUTO_ROLE_ID", 0)
 WELCOME_CHANNEL_ID = getattr(config, "VELCOR_WELCOME_CHANNEL_ID", 0)
 AUTO_REACT_CHANNEL_ID = getattr(config, "VELCOR_AUTO_REACT_CHANNEL_ID", 0)
 ABOUT_CHANNEL_ID = getattr(config, "VELCOR_ABOUT_CHANNEL_ID", 0)
-ENABLE_HOLDER_WELCOME = getattr(config, "ENABLE_HOLDER_WELCOME", True)
-HOLDER_WELCOME_PAUSED = getattr(config, "HOLDER_WELCOME_PAUSED", False)
-HOLDER_VERIFIED_ROLE_ID = int(getattr(config, "HOLDER_VERIFIED_ROLE_ID", 0) or 0)
-HOLDER_WELCOME_CHANNEL_ID = int(getattr(config, "HOLDER_WELCOME_CHANNEL_ID", 0) or 0)
-HOLDER_VERIFICATION_LOG_CHANNEL_ID = int(
-    getattr(config, "HOLDER_VERIFICATION_LOG_CHANNEL_ID", 0) or 0
-)
-HOLDER_WELCOME_LOG_LOOKBACK_HOURS = int(
-    getattr(config, "HOLDER_WELCOME_LOG_LOOKBACK_HOURS", 24) or 24
-)
-HOLDER_CLAIM_ROLES_CHANNEL_ID = int(getattr(config, "HOLDER_CLAIM_ROLES_CHANNEL_ID", 0) or 0)
-HOLDER_WELCOME_MESSAGE = getattr(config, "HOLDER_WELCOME_MESSAGE", "")
-
-_DISCORD_MENTION_RE = re.compile(r"<@!?(\d+)>")
-
-
 def _auto_react_emoji() -> discord.PartialEmoji | str:
     """Custom guild emoji or unicode fallback for success-channel auto-reactions."""
     emoji_id = int(getattr(config, "VELCOR_AUTO_REACT_EMOJI_ID", 0) or 0)
@@ -1201,8 +1184,6 @@ class VelcorFeatures(commands.Cog):
         self.bot = bot
         self.guild_settings: dict = {}
         self.scan_in_progress: dict = {}
-        self._holder_welcome_locks: dict[tuple[int, int], asyncio.Lock] = {}
-        self._holder_welcome_recovery_started = False
         init_database()
         self.guild_settings = load_all_settings()
 
@@ -1212,196 +1193,6 @@ class VelcorFeatures(commands.Cog):
     async def on_ready(self):
         n = register_claim_role_views(self.bot)
         print(f"[VelcorFeatures] Cog loaded — claim-role dropdowns registered: {n}")
-        print(
-            "[VelcorFeatures] Holder welcome "
-            f"{'paused' if HOLDER_WELCOME_PAUSED else 'active'} "
-            f"(role={HOLDER_VERIFIED_ROLE_ID}, channel={HOLDER_WELCOME_CHANNEL_ID}, "
-            f"verification_log={HOLDER_VERIFICATION_LOG_CHANNEL_ID})"
-        )
-        if not ENABLE_HOLDER_WELCOME and not HOLDER_WELCOME_PAUSED:
-            print(
-                "[VelcorFeatures] Ignoring legacy ENABLE_HOLDER_WELCOME=0; "
-                "set HOLDER_WELCOME_PAUSED=1 to intentionally pause welcomes."
-            )
-        if not self._holder_welcome_recovery_started:
-            self._holder_welcome_recovery_started = True
-            asyncio.create_task(self._recover_recent_holder_welcomes())
-
-    @staticmethod
-    def _holder_ids_from_verification_message(message: discord.Message) -> set[int]:
-        """Return user IDs mentioned by an exact Holder Verified log embed."""
-        ids: set[int] = set()
-        for embed in message.embeds:
-            if not (embed.title or "").strip().casefold().endswith("holder verified"):
-                continue
-            text = json.dumps(embed.to_dict(), ensure_ascii=False)
-            ids.update(int(value) for value in _DISCORD_MENTION_RE.findall(text))
-        return ids
-
-    async def _welcome_holder_once(self, member: discord.Member, *, source: str) -> bool:
-        """Send the first-ever holder welcome, serialized across all triggers."""
-        if HOLDER_WELCOME_PAUSED:
-            return False
-        if not HOLDER_VERIFIED_ROLE_ID or not HOLDER_WELCOME_CHANNEL_ID:
-            return False
-        if member.bot or not member.guild:
-            return False
-        if HOLDER_VERIFIED_ROLE_ID not in {int(role.id) for role in member.roles}:
-            return False
-
-        key = (int(member.guild.id), int(member.id))
-        lock = self._holder_welcome_locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            try:
-                holder_welcome_store.init_db()
-                if holder_welcome_store.has_welcomed_holder(member.guild.id, member.id):
-                    holder_welcome_store.mark_holder_seen(
-                        guild_id=member.guild.id,
-                        user_id=member.id,
-                        role_id=HOLDER_VERIFIED_ROLE_ID,
-                    )
-                    return False
-            except Exception as e:
-                print(f"[VelcorFeatures] Holder welcome dedupe unavailable; skipping welcome: {e}")
-                return False
-
-            channel = member.guild.get_channel(HOLDER_WELCOME_CHANNEL_ID)
-            if channel is None:
-                try:
-                    channel = await member.guild.fetch_channel(HOLDER_WELCOME_CHANNEL_ID)
-                except Exception as e:
-                    print(f"[VelcorFeatures] Holder welcome channel unavailable: {e}")
-                    return False
-
-            claim_channel = None
-            if HOLDER_CLAIM_ROLES_CHANNEL_ID:
-                claim_channel = member.guild.get_channel(HOLDER_CLAIM_ROLES_CHANNEL_ID)
-            claim_channel_text = (
-                claim_channel.mention
-                if claim_channel
-                else f"<#{HOLDER_CLAIM_ROLES_CHANNEL_ID}>"
-            )
-            body = (HOLDER_WELCOME_MESSAGE or "Welcome, {mention} to the Velcorians family!").format(
-                mention=member.mention,
-                claim_roles_channel=claim_channel_text,
-                user=member.display_name,
-                guild=member.guild.name,
-            )
-
-            try:
-                sent = await channel.send(body)
-            except discord.Forbidden:
-                print(f"[VelcorFeatures] No permission in holder welcome channel {HOLDER_WELCOME_CHANNEL_ID}")
-                return False
-            except Exception as e:
-                print(f"[VelcorFeatures] Holder welcome send failed: {e}")
-                return False
-
-            try:
-                holder_welcome_store.mark_holder_seen(
-                    guild_id=member.guild.id,
-                    user_id=member.id,
-                    role_id=HOLDER_VERIFIED_ROLE_ID,
-                    welcome_message_id=getattr(sent, "id", None),
-                )
-            except Exception as e:
-                print(f"[VelcorFeatures] Holder welcome sent but dedupe save failed: {e}")
-            print(
-                f"[VelcorFeatures] Holder welcome sent to {member} "
-                f"({member.id}) via {source}"
-            )
-            return True
-
-    async def _handle_holder_verification_log(self, message: discord.Message) -> int:
-        # Verification providers can post this embed in different staff-log
-        # channels. The exact title, bot author, current Holder role and the
-        # persistent first-welcome check are the trust boundaries here.
-        if not message.guild:
-            return 0
-        welcomed = 0
-        for user_id in self._holder_ids_from_verification_message(message):
-            member = message.guild.get_member(user_id)
-            if member is None:
-                try:
-                    member = await message.guild.fetch_member(user_id)
-                except Exception:
-                    continue
-            if await self._welcome_holder_once(member, source="verification-log"):
-                welcomed += 1
-        return welcomed
-
-    async def _recover_holder_role_audits(self, cutoff: datetime) -> int:
-        """Recover Holder grants missed while the gateway was unavailable."""
-        recovered = 0
-        for guild in self.bot.guilds:
-            try:
-                async for entry in guild.audit_logs(
-                    limit=100,
-                    action=discord.AuditLogAction.member_role_update,
-                    after=cutoff,
-                    oldest_first=True,
-                ):
-                    added_roles = getattr(entry.after, "roles", None) or []
-                    if HOLDER_VERIFIED_ROLE_ID not in {
-                        int(role.id) for role in added_roles
-                    }:
-                        continue
-                    member = guild.get_member(entry.target.id)
-                    if member is None:
-                        try:
-                            member = await guild.fetch_member(entry.target.id)
-                        except Exception:
-                            continue
-                    if await self._welcome_holder_once(member, source="role-audit-recovery"):
-                        recovered += 1
-            except discord.Forbidden:
-                print(
-                    f"[VelcorFeatures] Cannot inspect role audit history in {guild.name}; "
-                    "the live role listener remains active."
-                )
-            except Exception as e:
-                print(f"[VelcorFeatures] Holder role audit recovery failed in {guild.name}: {e}")
-        return recovered
-
-    async def _recover_recent_holder_welcomes(self) -> None:
-        """Replay recent role grants and verifier logs to heal missed events."""
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=HOLDER_WELCOME_LOG_LOOKBACK_HOURS)
-        recovered = await self._recover_holder_role_audits(cutoff)
-
-        messages_checked = 0
-        if HOLDER_VERIFICATION_LOG_CHANNEL_ID:
-            try:
-                channel = self.bot.get_channel(HOLDER_VERIFICATION_LOG_CHANNEL_ID)
-                if channel is None:
-                    channel = await self.bot.fetch_channel(HOLDER_VERIFICATION_LOG_CHANNEL_ID)
-                messages = [message async for message in channel.history(limit=100, after=cutoff)]
-                messages_checked = len(messages)
-                for message in reversed(messages):
-                    recovered += await self._handle_holder_verification_log(message)
-            except Exception as e:
-                print(f"[VelcorFeatures] Holder verification-log recovery unavailable: {e}")
-
-        print(
-            f"[VelcorFeatures] Holder welcome recovery checked role audit history and "
-            f"{messages_checked} verification log message(s); welcomed={recovered}"
-        )
-
-    @commands.Cog.listener()
-    async def on_member_update(self, before: discord.Member, after: discord.Member):
-        if HOLDER_WELCOME_PAUSED:
-            return
-        if not HOLDER_VERIFIED_ROLE_ID or not HOLDER_WELCOME_CHANNEL_ID:
-            return
-        if after.bot or not after.guild:
-            return
-
-        before_role_ids = {int(role.id) for role in before.roles}
-        after_role_ids = {int(role.id) for role in after.roles}
-        if HOLDER_VERIFIED_ROLE_ID not in after_role_ids:
-            return
-        if HOLDER_VERIFIED_ROLE_ID in before_role_ids:
-            return
-        await self._welcome_holder_once(after, source="member-update")
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
@@ -1530,7 +1321,6 @@ class VelcorFeatures(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if message.author.bot:
-            await self._handle_holder_verification_log(message)
             return
         if not message.guild:
             return
@@ -1791,89 +1581,6 @@ class VelcorFeatures(commands.Cog):
         # Manually fire the on_member_join logic
         await self.on_member_join(member)
         await ctx.send("✅ Test complete. Check bot logs for details.")
-
-    @commands.command(
-        name="backfill_holder_welcomes",
-        aliases=["seed_holder_welcomes"],
-        help="Mark all CURRENT holders as already-welcomed, without sending any "
-             "message, so re-verification never re-triggers the welcome (Admin only)",
-    )
-    @commands.has_permissions(administrator=True)
-    async def backfill_holder_welcomes(self, ctx):
-        """One-time seed for existing holders.
-
-        The welcome-dedup store (holder_welcome_store) only gets a row when
-        on_member_update fires and sends a welcome. Anyone who was already a
-        verified holder before that system existed has no row — so if their
-        role is ever removed and re-applied (re-verification), they'd get a
-        fresh "welcome to the family" message despite already being a
-        longtime holder. This scans current role-holders and marks them seen
-        WITHOUT sending anything, closing that gap.
-        """
-        if not HOLDER_VERIFIED_ROLE_ID:
-            await ctx.send("⚠️ HOLDER_VERIFIED_ROLE_ID is not configured.")
-            return
-
-        role = ctx.guild.get_role(HOLDER_VERIFIED_ROLE_ID)
-        if role is None:
-            await ctx.send(f"⚠️ Role {HOLDER_VERIFIED_ROLE_ID} not found in this server.")
-            return
-
-        try:
-            holder_welcome_store.init_db()
-        except Exception as e:
-            await ctx.send(f"⚠️ Could not initialize the welcome-tracking store: {e}")
-            return
-
-        status = await ctx.send(
-            f"🔎 Scanning current holders of {role.mention} — fetching the full "
-            "member list from Discord (not just the cache), this can take a "
-            "moment on large servers..."
-        )
-
-        already = 0
-        newly_marked = 0
-        skipped_bots = 0
-        errors = 0
-
-        # fetch_members hits the Discord API directly rather than relying on
-        # the local member cache, which matters here: chunk_guilds_at_startup
-        # is disabled (memory), so the cache may not hold every member who
-        # hasn't recently triggered an event.
-        async for member in ctx.guild.fetch_members(limit=None):
-            if role not in member.roles:
-                continue
-            if member.bot:
-                skipped_bots += 1
-                continue
-            try:
-                if holder_welcome_store.has_welcomed_holder(ctx.guild.id, member.id):
-                    already += 1
-                    continue
-                holder_welcome_store.mark_holder_seen(
-                    guild_id=ctx.guild.id,
-                    user_id=member.id,
-                    role_id=HOLDER_VERIFIED_ROLE_ID,
-                )
-                newly_marked += 1
-            except Exception as e:
-                errors += 1
-                print(f"[VelcorFeatures] Holder welcome backfill error for {member.id}: {e}")
-
-        summary = (
-            f"✅ Backfill complete for {role.mention}.\n"
-            f"• **{newly_marked}** existing holder(s) newly marked as already-welcomed "
-            f"(no message sent)\n"
-            f"• **{already}** already recorded — no change\n"
-            f"• **{skipped_bots}** bot(s) skipped\n"
-        )
-        if errors:
-            summary += f"• ⚠️ **{errors}** error(s) — check logs\n"
-        summary += (
-            "\nFrom now on, if any of these members' role is removed and "
-            "re-applied, they will **not** get a new welcome message."
-        )
-        await status.edit(content=summary)
 
     @commands.command(name="setup", help="Protect current channel from links (Admin only)")
     @commands.has_permissions(administrator=True)
