@@ -1,37 +1,3 @@
-import subprocess
-import sys
-from pathlib import Path
-
-# ── Purge stale Python bytecode BEFORE any project imports ─────────────────
-try:
-    _project_root = Path(__file__).resolve().parent
-    for _pyc_dir in _project_root.rglob("__pycache__"):
-        if _pyc_dir.is_dir():
-            for _f in list(_pyc_dir.iterdir()):
-                try:
-                    _f.unlink()
-                except Exception:
-                    pass
-    print("[BOOT] Cleared __pycache__ to ensure fresh code.", flush=True)
-except Exception:
-    pass
-
-# ── Print exact git commit so you know what code is running ────────────────
-try:
-    _commit = (
-        subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=_project_root)
-        .decode("utf-8")
-        .strip()
-    )
-    _branch = (
-        subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=_project_root)
-        .decode("utf-8")
-        .strip()
-    )
-    print(f"[BOOT] Running commit {_commit} on branch '{_branch}'", flush=True)
-except Exception:
-    print("[BOOT] Could not read git commit.", flush=True)
-
 import discord
 from discord.ext import commands, tasks
 import config
@@ -469,7 +435,6 @@ class BlockBrainBot(commands.Bot):
             # client using the available sessions, cutting connections/RAM.
             self.twitter_watcher = TwitterClient(label="watcher")
             self.twitter = self.twitter_watcher
-            print("[Profile] Community + TweetWatcher; Brain X pool is disabled.")
         else:
             _wc = int(getattr(config, "TWEET_WATCHER_SESSION_COUNT", 2))
             _split = int(getattr(config, "TWEET_WATCHER_PROXY_SPLIT", 8))
@@ -827,10 +792,10 @@ class BlockBrainBot(commands.Bot):
             engagement.init_db()
             sync_error = staking_sync_configuration_error()
             if sync_error:
-                print(f"    [StakingSync] DISABLED: {sync_error}")
+                print(f"[COMMUNITY] staking sync=OFF | reason={sync_error}")
             else:
                 queued_scores = engagement.queue_all_staking_scores()
-                print(f"    [StakingSync] Enabled; queued {queued_scores} existing score profile(s)")
+                print(f"[COMMUNITY] staking sync=ON | queued profiles={queued_scores}")
             self.add_view(TweetEngageView())
             if engagement.LOG_ENABLED and engagement.LOG_CHANNEL_ID:
                 # Honour the configured flush cadence before starting.
@@ -839,12 +804,11 @@ class BlockBrainBot(commands.Bot):
                 )
                 self.engagement_log_flush.start()
                 print(
-                    f"    [Engagement] Audit log → channel {engagement.LOG_CHANNEL_ID} "
-                    f"(batched every {engagement.LOG_FLUSH_SECONDS}s, "
-                    f"max {engagement.LOG_MAX_PER_FLUSH}/flush)"
+                    f"[COMMUNITY] engagement log=ON | channel={engagement.LOG_CHANNEL_ID} "
+                    f"| flush={engagement.LOG_FLUSH_SECONDS}s"
                 )
         except Exception as e:
-            print(f"    [Engagement] Setup failed: {e}")
+            print(f"[COMMUNITY] engagement setup failed: {type(e).__name__}: {e}")
         # Legacy button panels (old messages); new panels use ClaimRolesView dropdown
         _claim_roles_view = PingRolesView()
         if _claim_roles_view.children:
@@ -854,29 +818,19 @@ class BlockBrainBot(commands.Bot):
             self.tweet_watcher_task.start()
             _watch_count = len(database.list_tweet_watcher_handles())
             _watch_sessions = len(getattr(self.twitter_watcher, "_sessions", []) or [])
-            _watch_fallback = bool(
-                getattr(config, "TWEET_WATCHER_FALLBACK_TO_BRAIN_POOL", True)
-                and self.twitter_watcher is not self.twitter
-            )
             print(
-                f"    [TweetWatcher] Enabled: {_watch_count} account(s), "
-                f"every {config.TWEET_WATCHER_INTERVAL_MIN}m → channel "
-                f"{config.TWEET_WATCHER_CHANNEL_ID}; watcher sessions={_watch_sessions}, "
-                f"Brain fallback={'on' if _watch_fallback else 'off'}"
+                f"[X] watcher=ON | accounts={_watch_count} | interval={config.TWEET_WATCHER_INTERVAL_MIN}m "
+                f"| channel={config.TWEET_WATCHER_CHANNEL_ID} | sessions={_watch_sessions} "
+                f"| proxies={len(getattr(self.twitter_watcher, '_all_proxies', []) or [])}"
             )
         else:
             _watch_reason = "disabled" if not getattr(config, "TWEET_WATCHER_ENABLED", False) else "channel not configured"
-            print(f"    [TweetWatcher] Not running: {_watch_reason}.")
+            print(f"[X] watcher=OFF | reason={_watch_reason}")
         if config.IPROYAL_API_TOKEN and config.IPROYAL_ALERT_USER_IDS:
             self.iproyal_balance_task.start()
-            print(
-                f"    [IPRoyal] Traffic monitor enabled: every "
-                f"{config.IPROYAL_BALANCE_CHECK_HOURS:g}h, warning ≤ "
-                f"{config.IPROYAL_WARNING_GB:g} GB, critical ≤ "
-                f"{config.IPROYAL_CRITICAL_GB:g} GB"
-            )
+            print(f"[PROXY] balance monitor=ON | interval={config.IPROYAL_BALANCE_CHECK_HOURS:g}h")
         elif config.IPROYAL_API_TOKEN:
-            print("    [IPRoyal] Traffic monitor not running: no Discord alert user IDs configured.")
+            print("[PROXY] balance monitor=OFF | reason=no Discord DM recipient configured")
         if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False):
             self.monitor_twitter.start()
             if getattr(config, "BRAIN_SCAN_STARTUP_CATCHUP", True):
@@ -888,8 +842,6 @@ class BlockBrainBot(commands.Bot):
             if config.ENABLE_X_DAILY_RECAP:
                 self.x_daily_recap_task.start()
             self.recalculate_hva_scores.start()
-        else:
-            print("    [BrainScan] Removed from this deployment.")
         if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False):
             self.daily_mints_auto_feed.start()
         if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_KOLFI_FEED and config.KOLFI_API_KEY:
@@ -1005,8 +957,6 @@ class BlockBrainBot(commands.Bot):
                 f"    [WalletTracker] No reachable ETH NFT channel(s) — wallet tracker skipped "
                 f"(check DISCORD_NFT_CHANNEL_ID and bot permissions: View Channel, Send Messages, Embed Links)."
             )
-        else:
-            print("    [WalletTracker] Removed from this deployment.")
 
         # Live + hot mints (nftscan-style WebSocket feed or legacy getLogs poller)
         if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False) and getattr(config, "ENABLE_NFTSCAN_LIVE_MINTS", True):
@@ -1089,8 +1039,6 @@ class BlockBrainBot(commands.Bot):
                     print(
                         f"    [LiveMints] DISCORD_MINTS_CHANNEL_ID={mints_id} not found / no access."
                     )
-        else:
-            print("    [LiveMints] Removed from this deployment.")
 
     async def _resolve_configured_channel(self, cid: int, label: str):
         """Resolve an operator-configured channel id, reporting WHY it failed.
@@ -1148,16 +1096,13 @@ class BlockBrainBot(commands.Bot):
                     pass
 
     async def on_ready(self):
-        print(f"{self._get_log_prefix()} Logged in as {self.user} (ID: {self.user.id})")
-        print("------")
+        print(f"[READY] Discord connected as {self.user} | profile=community+x-watcher")
 
         brain_enabled = getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False)
         if brain_enabled:
             await self.rebuild_channel_caches()
             print(f"📡 Channels loaded: {len(self.active_main_channels)} main, {len(self.active_escalation_channels)} escalation")
             print(f"   Age-based: {len(self.new_projects_channels)} new (≤30d), {len(self.established_projects_channels)} established (31-130d)")
-        else:
-            print("🪶 Lightweight profile active: community + TweetWatcher only.")
         # Discovery alerts route to the age-based channels (falling back to main).
         # If BOTH are empty, every discovery is silently discarded — surface that
         # loudly instead of letting scans run all day into the void.
@@ -1186,7 +1131,6 @@ class BlockBrainBot(commands.Bot):
             else:
                 _sched = f"every {config.CHECK_INTERVAL_SECONDS}s"
             print(f"{self._get_log_prefix()} ✔ Twikit: {n_tw} cookie session(s) for brain scan ({_sched}).")
-        print(f"👉 Try typing '!velcor3 ping' in your server to test responsiveness.")
         if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False) and config.ENABLE_DAILY_MINTS_AUTO and config.DAILY_MINTS_AUTO_CHANNEL_ID:
             print(
                 f"   📅 Daily Mints auto: {config.DAILY_MINTS_AUTO_TIME} UTC → channel {config.DAILY_MINTS_AUTO_CHANNEL_ID} "
@@ -2919,9 +2863,9 @@ class BlockBrainBot(commands.Bot):
                 fallback_twitter_client=fallback,
             )
             if posted:
-                print(f"[TweetWatcher] Posted {posted} new tweet(s)")
+                print(f"[X] posted={posted} new tweet(s)")
         except Exception as e:
-            print(f"[TweetWatcher] Error in watcher loop: {e}")
+            print(f"[X] watcher cycle failed: {type(e).__name__}: {e}")
         finally:
             if _shared_pool:
                 self._end_twitter_job("TweetWatcher")
@@ -2940,7 +2884,7 @@ class BlockBrainBot(commands.Bot):
 
             await check_and_notify(self)
         except Exception as exc:
-            print(f"[IPRoyal] Traffic check failed: {type(exc).__name__}: {exc}")
+            print(f"[PROXY] balance check failed: {type(exc).__name__}: {exc}")
 
     @iproyal_balance_task.before_loop
     async def before_iproyal_balance_task(self):

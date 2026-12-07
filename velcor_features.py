@@ -217,7 +217,8 @@ def init_database():
 
     conn.commit()
     conn.close()
-    print("[VelcorFeatures] Database initialized")
+    if getattr(config, "VELCOR3_VERBOSE_LOGS", False):
+        print("[COMMUNITY] database initialized")
     sys.stdout.flush()
 
 
@@ -1192,7 +1193,7 @@ class VelcorFeatures(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         n = register_claim_role_views(self.bot)
-        print(f"[VelcorFeatures] Cog loaded — claim-role dropdowns registered: {n}")
+        print(f"[COMMUNITY] claim-role panels={n}")
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:

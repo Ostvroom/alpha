@@ -285,7 +285,7 @@ class TweetEngageView(View):
         uid, mid = interaction.user.id, interaction.message.id
         row = engagement.get_tweet_for_message(mid)
         if not row:
-            print(f"[TweetWatcher] engage-start: message {mid} not in tweet_engage_posts (stale alert)")
+            print(f"[X/ENGAGE] stale alert | message={mid}")
             await interaction.response.send_message(
                 "This alert is no longer active.", ephemeral=True
             )
@@ -294,7 +294,7 @@ class TweetEngageView(View):
         tweet_id = str(row.get("tweet_id") or "")
         url = str(row.get("tweet_url") or "")
         started = engagement.record_engage_start(uid, tweet_id)
-        print(f"[TweetWatcher] engage-start: user={uid} tweet={tweet_id} saved={started}")
+        _log(f"[X/ENGAGE] started | user={uid} | tweet={tweet_id} | saved={started}", verbose=True)
         if not started:
             # Tell the truth instead of showing the "tap below, you're good"
             # message when the start wasn't actually saved — that mismatch
@@ -331,7 +331,7 @@ class TweetEngageView(View):
         uid, mid = interaction.user.id, interaction.message.id
         row = engagement.get_tweet_for_message(mid)
         if not row:
-            print(f"[TweetWatcher] engage-claim: message {mid} not in tweet_engage_posts (stale alert)")
+            print(f"[X/ENGAGE] stale claim | message={mid}")
             await interaction.response.send_message(
                 "This alert is no longer claimable.", ephemeral=True
             )
@@ -339,7 +339,7 @@ class TweetEngageView(View):
 
         tweet_id = str(row.get("tweet_id") or "")
         ok, reason, pts = engagement.claim_tweet_engagement(uid, tweet_id)
-        print(f"[TweetWatcher] engage-claim: user={uid} tweet={tweet_id} ok={ok} reason={reason} pts={pts}")
+        _log(f"[X/ENGAGE] claim | user={uid} | tweet={tweet_id} | ok={ok} | reason={reason} | points={pts}", verbose=True)
 
         if ok:
             msg = f"✅ **+{pts} points** — thanks for engaging! 🎉"
@@ -354,7 +354,7 @@ class TweetEngageView(View):
             # first" instead of requiring them to notice and go back.
             url = str(row.get("tweet_url") or "")
             auto_started = engagement.record_engage_start(uid, tweet_id)
-            print(f"[TweetWatcher] engage-claim: auto-start user={uid} tweet={tweet_id} saved={auto_started}")
+            _log(f"[X/ENGAGE] auto-start | user={uid} | tweet={tweet_id} | saved={auto_started}", verbose=True)
             if auto_started:
                 unlock_ts = int(time.time() + engagement.MIN_ENGAGE_DELAY_SEC)
                 link_view = View(timeout=max(180, engagement.MIN_ENGAGE_DELAY_SEC + 60))
@@ -552,7 +552,7 @@ async def _fetch_recent_tweets(
                 _log(f"[TweetWatcher] Resolving uid for @{handle} (cache/get_user_id)", verbose=True)
                 user_id = await twitter_client.get_user_id(handle)
             except Exception as e:
-                print(f"[TweetWatcher] get_user_id error for @{handle}: {e}")
+                _log(f"[X] @{handle} cached ID lookup failed: {e}", verbose=True)
         else:
             _log(f"[TweetWatcher] Reusing stored uid {user_id} for @{handle}", verbose=True)
 
@@ -569,7 +569,7 @@ async def _fetch_recent_tweets(
                 )
 
         if not user_id:
-            print(f"[TweetWatcher] Could not resolve user: {handle}")
+            print(f"[X] @{handle} check failed | account could not be resolved")
             return []
 
         _log(f"[TweetWatcher] @{screen_name} resolved to uid {user_id}", verbose=True)
@@ -580,9 +580,9 @@ async def _fetch_recent_tweets(
         _log(f"[TweetWatcher] Got {len(tweets or [])} tweets for @{handle}", verbose=True)
         return tweets or []
     except Exception as e:
-        print(f"[TweetWatcher] Error fetching tweets for {handle}: {e}")
         if _is_transport_error(e):
             raise TweetWatcherTransportError(str(e)) from e
+        print(f"[X] @{handle} check failed: {type(e).__name__}: {e}")
         return []
 
 
@@ -751,7 +751,7 @@ async def check_watched_accounts(
     started_at = time.monotonic()
     _log(f"[TweetWatcher] Starting check - channel={ch_id}, role={r_id}, interval={interval}min", verbose=True)
     if not ch_id:
-        print("[TweetWatcher] No channel configured — skipping")
+        print("[X] watcher cycle skipped | channel not configured")
         return 0
 
     if channel is None:
@@ -761,7 +761,7 @@ async def check_watched_accounts(
                 channel = await bot.fetch_channel(ch_id)
                 _log(f"[TweetWatcher] Fetched channel: #{getattr(channel, 'name', ch_id)}", verbose=True)
             except Exception as e:
-                print(f"[TweetWatcher] Cannot access channel {ch_id}: {e}")
+                print(f"[X] watcher cycle skipped | channel={ch_id} unavailable: {e}")
                 return 0
 
     watched = database.list_tweet_watcher_handles()
@@ -799,8 +799,7 @@ async def check_watched_accounts(
             primary_timed_out = True
             transport_failed = True
             print(
-                f"[TweetWatcher] Timeout fetching @{handle} after "
-                f"{_handle_timeout_sec():.0f}s on watcher pool."
+                f"[X] @{handle} timed out after {_handle_timeout_sec():.0f}s"
             )
         except TweetWatcherTransportError:
             transport_failed = True
@@ -814,27 +813,23 @@ async def check_watched_accounts(
             and fallback_twitter_client is not twitter_client
         ):
             reason = "timeout" if primary_timed_out else "empty response"
-            print(f"[TweetWatcher] @{handle}: watcher pool {reason}; retrying on Brain pool.")
+            print(f"[X] @{handle} primary pool returned {reason}; trying backup X pool")
             try:
                 tweets = await _fetch_with_timeout(fallback_twitter_client)
             except asyncio.TimeoutError:
                 transport_failed = True
                 print(
-                    f"[TweetWatcher] Timeout fetching @{handle} after "
-                    f"{_handle_timeout_sec():.0f}s on Brain fallback pool."
+                    f"[X] @{handle} backup pool timed out after {_handle_timeout_sec():.0f}s"
                 )
             except TweetWatcherTransportError:
                 transport_failed = True
 
         if not tweets:
             if transport_failed:
-                print(
-                    f"[TweetWatcher] X transport unavailable for @{handle}; "
-                    "account failure counter unchanged."
-                )
+                print(f"[X] @{handle} check deferred | no usable X session; last_seen unchanged")
                 continue
             _record_handle_failure(handle)
-            print(f"[TweetWatcher] No tweets returned for @{handle}; keeping last_seen unchanged.")
+            print(f"[X] @{handle} returned no posts | last_seen unchanged")
             continue
 
         _record_handle_success(handle)
@@ -935,10 +930,10 @@ async def check_watched_accounts(
 
                 posted += 1
                 newest_posted_tid = tid
-                print(f"[TweetWatcher] Posted tweet {tid} from @{handle}")
+                print(f"[X] posted tweet={tid} | account=@{handle}")
                 await asyncio.sleep(1.5)  # gentle pace between posts
             except Exception as e:
-                print(f"[TweetWatcher] Failed to post tweet {tid}: {e}")
+                print(f"[X] Discord post failed | tweet={tid} | account=@{handle}: {e}")
 
         # Update state only through the newest tweet that was actually posted.
         # If Discord send fails, keeping last_seen behind lets the next cycle retry.
@@ -1013,7 +1008,7 @@ async def post_latest_for_handle(
         and fallback_twitter_client is not None
         and fallback_twitter_client is not twitter_client
     ):
-        print(f"[TweetWatcher] Test for @{h}: watcher pool failed; retrying on Brain pool.")
+        print(f"[X] test @{h}: primary pool failed; trying backup X pool")
         try:
             tweets = await _fetch_with_timeout(fallback_twitter_client)
         except asyncio.TimeoutError:
@@ -1063,7 +1058,7 @@ async def post_latest_for_handle(
         uid = getattr(user, "id", "") or getattr(user, "user_id", "") or ""
         database.upsert_tweet_watcher_state(h, str(uid), tid)
 
-    print(f"[TweetWatcher] Test posted latest tweet {tid or '?'} from @{h}")
+    print(f"[X] test posted tweet={tid or '?'} | account=@{h}")
     return True, f"Posted latest fetched tweet/RT for @{h} to <#{getattr(channel, 'id', ch_id)}>."
 
 

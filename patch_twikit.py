@@ -154,9 +154,9 @@ def apply_patch():
         # Wipe the ENTIRE __pycache__ for x_client_transaction so stale .pyc
         # can't shadow the freshly written .py file on next import.
         _clear_pycache(path)
-        print("    [PATCH] twikit transaction.py fixes applied + pycache cleared.")
+        _patch_log("[X/PATCH] transaction fixes applied")
     else:
-        print("    [PATCH] transaction.py already up to date (file layer).")
+        _patch_log("[X/PATCH] transaction layer ready")
 
     apply_patch_user_entities()
 
@@ -247,7 +247,7 @@ def _apply_transport_monkey_patch():
         else:
             _twikit_client_mod.AsyncClient = _TwikitAsyncClient
             _twikit_client_mod.AsyncClient._is_curl_cffi_patched = True
-            print("    [PATCH] twikit.client.client AsyncClient -> curl_cffi transport (memory).")
+            _patch_log("[X/PATCH] client transport ready")
     except Exception:
         pass
 
@@ -258,7 +258,7 @@ def _apply_transport_monkey_patch():
         else:
             _twikit_guest_mod.AsyncClient = _TwikitAsyncClient
             _twikit_guest_mod.AsyncClient._is_curl_cffi_patched = True
-            print("    [PATCH] twikit.guest.client AsyncClient -> curl_cffi transport (memory).")
+            _patch_log("[X/PATCH] guest transport ready")
     except Exception:
         pass
 
@@ -413,7 +413,7 @@ def _apply_monkey_patch():
 
             _patched_client_request._cookie_dup_patch = True
             Client.request = _patched_client_request
-            print("    [PATCH] twikit Client.request pre-sanitizes duplicate __cf_bm cookies.")
+            _patch_log("[X/PATCH] client cookie sanitizer ready")
     except Exception as e:
         print(f"    [PATCH] Could not patch Client.request (cookie sanitize): {e}")
 
@@ -432,7 +432,7 @@ def _apply_monkey_patch():
 
             _patched_guest_request._cookie_dup_patch = True
             GuestClient.request = _patched_guest_request
-            print("    [PATCH] twikit GuestClient.request pre-sanitizes duplicate __cf_bm cookies.")
+            _patch_log("[X/PATCH] guest cookie sanitizer ready")
     except Exception as e:
         print(f"    [PATCH] Could not patch GuestClient.request (cookie sanitize): {e}")
 
@@ -459,10 +459,7 @@ def _apply_monkey_patch():
     # ── httpx-curl-cffi transport monkey-patch fallback ──────────────────────
     _apply_transport_monkey_patch()
 
-    print(
-        "    [PATCH] In-memory monkey-patch applied "
-        "(get_indices, get_animation_key, init, _get_user_state, cookie dedupe, curl_cffi transport)."
-    )
+    _patch_log("[X/PATCH] runtime safeguards ready")
 
     # ── patch User.__init__ ─────────────────────────────────────────────────
     # The user.py file patch fixes the source on disk, but the User class is
@@ -532,7 +529,7 @@ def _patch_user_class(module_path: str, class_name: str):
 
         _safe_user_init._is_patched = True
         UserClass.__init__ = _safe_user_init
-        print(f"    [PATCH] {module_path}.{class_name}.__init__ safe-guarded (pre-process).")
+        _patch_log(f"[X/PATCH] {module_path}.{class_name} parser ready")
     except Exception as e:
         print(f"    [PATCH] Could not patch {module_path}.{class_name}: {e}")
 
@@ -592,7 +589,7 @@ def apply_patch_user_entities():
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
         _clear_pycache(path)
-        print(f"    [PATCH] twikit user parsing safe-guards -> {rel}")
+        _patch_log(f"[X/PATCH] user parser updated: {rel}")
 
 
 if __name__ == "__main__":

@@ -95,7 +95,7 @@ async def check_and_notify(bot) -> float:
                 await user.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
                 delivered = True
             except Exception as exc:
-                print(f"[IPRoyal] Could not DM configured user {user_id}: {type(exc).__name__}: {exc}")
+                print(f"[PROXY] alert DM failed for user {user_id}: {type(exc).__name__}: {exc}")
 
     # Save healthy checks immediately. For a low balance, only advance the alert
     # level after at least one DM succeeds so a temporary Discord failure retries.
@@ -107,5 +107,5 @@ async def check_and_notify(bot) -> float:
             alerted=bool(should_alert and delivered),
         )
 
-    print(f"[IPRoyal] Residential traffic remaining: {available:.2f} GB ({level})")
+    print(f"[PROXY] balance={available:.2f} GB | status={level.upper()}")
     return available

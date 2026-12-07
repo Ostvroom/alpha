@@ -409,8 +409,8 @@ async def log_all_proxy_health(timeout: float = 22.0):
     # out on any given probe is normal — NOT dead. Only raise the replace flag
     # when the pool is genuinely degraded (<70% reachable), so the log doesn't
     # cry wolf and push the operator to swap healthy-but-slow proxies.
-    flag = "  ⚠️ pool degraded — check/replace proxies" if (total and alive < 0.7 * total) else ""
-    print(f"[ProxyHealth] {alive}/{total} proxies reachable (slow residential — transient timeouts are normal){flag}", flush=True)
+    status = "DEGRADED" if (total and alive < 0.7 * total) else "OK"
+    print(f"[PROXY] health={alive}/{total} reachable | status={status}", flush=True)
 
 
 class TwitterClient:
@@ -465,7 +465,8 @@ class TwitterClient:
         self._user_agents = _build_tls_matched_user_agents()
         try:
             _ua_major = _chrome_impersonate_major()
-            print(f"[TwitterClient] UA pinned to Chrome {_ua_major} (matches curl_cffi TLS impersonation)", flush=True)
+            if getattr(config, "VELCOR3_VERBOSE_LOGS", False):
+                print(f"[X] TLS profile=Chrome {_ua_major}", flush=True)
         except Exception:
             pass
         
@@ -825,13 +826,12 @@ class TwitterClient:
             trimmed = self._sessions[start:end]
             if trimmed:
                 self._sessions = trimmed
-        # Always-on summary so pool separation is visible in production logs.
-        _files = [os.path.basename(s.get('cookie_path') or '?') for s in self._sessions]
-        print(
-            f"[Pool:{self.label}] {len(self._sessions)} session(s), "
-            f"{len(self._all_proxies)} proxies: {_files}",
-            flush=True,
-        )
+        if getattr(config, "VELCOR3_VERBOSE_LOGS", False):
+            print(
+                f"[X] pool={self.label} | sessions={len(self._sessions)} "
+                f"| proxies={len(self._all_proxies)}",
+                flush=True,
+            )
         self._normalize_session_idx()
 
     # ── Scweet helpers ───────────────────────────────────────────────────────
@@ -1619,10 +1619,8 @@ class TwitterClient:
                     for k, v in (neg or {}).items()
                     if v is not None and str(v).replace(".", "", 1).isdigit()
                 }
-                print(
-                    f"Loaded {len(ids)} IDs (+{len(neg)} negative) from Resolver Cache "
-                    f"(prevents re-searching handles)."
-                )
+                if getattr(config, "VELCOR3_VERBOSE_LOGS", False):
+                    print(f"[X] resolver cache={len(ids)} ids, {len(neg)} negative")
             except Exception:
                 print("WARN: Error loading User ID cache.")
                 ids, neg = {}, {}

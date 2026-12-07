@@ -71,14 +71,11 @@ def _print_startup_paths() -> None:
     from app_paths import BASE_DIR, DATA_DIR, ensure_dirs
 
     ensure_dirs()
-    cookie = Path(DATA_DIR) / "cookies.json"
     db_bb = Path(DATA_DIR) / "block_brain.db"
+    cookie_count = len(list(Path(DATA_DIR).glob("cookies*.json")))
     print(
-        f"[Velcor3] DATA_DIR={DATA_DIR} "
-        f"(env DATA_DIR={'set' if (os.environ.get('DATA_DIR') or '').strip() else 'unset'}) "
-        f"| cookies.json={'yes' if cookie.is_file() else 'no'} "
-        f"| block_brain.db={'yes' if db_bb.is_file() else 'no'} "
-        f"| etc_secrets_cookies={'yes' if Path('/etc/secrets/cookies.json').is_file() else 'no'}",
+        f"[STORAGE] data={DATA_DIR} | database={'ready' if db_bb.is_file() else 'new'} "
+        f"| X cookie files={cookie_count}",
         flush=True,
     )
     if getattr(config, "VELCOR3_VERBOSE_LOGS", False):
@@ -130,7 +127,7 @@ def _start_website_server() -> None:
             def log_message(self, *args):
                 pass  # silence per-request access logging
 
-        print(f"[Velcor3] Health server on port {port} (website decoupled)", flush=True)
+        print(f"[HTTP] health check listening on :{port}", flush=True)
         ThreadingHTTPServer(("0.0.0.0", port), _Health).serve_forever()
     except Exception as e:
         print(f"[Velcor3] Health server failed to start: {e}", flush=True)
@@ -238,9 +235,9 @@ def _hard_reset_token_alerts_once() -> None:
 
 
 def main():
+    project_root = Path(__file__).resolve().parent
     # ── Purge stale Python bytecode so updates always take effect ────────────
     try:
-        project_root = Path(__file__).resolve().parent
         for pyc_dir in project_root.rglob("__pycache__"):
             if pyc_dir.is_dir():
                 for f in list(pyc_dir.iterdir()):
@@ -248,7 +245,6 @@ def main():
                         f.unlink()
                     except Exception:
                         pass
-        print("[BOOT] Cleared __pycache__ to ensure fresh code.", flush=True)
     except Exception:
         pass
 
@@ -259,12 +255,7 @@ def main():
             .decode("utf-8")
             .strip()
         )
-        branch = (
-            subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_root)
-            .decode("utf-8")
-            .strip()
-        )
-        print(f"[BOOT] Running commit {commit} on branch '{branch}'", flush=True)
+        print(f"[BOOT] Velcor3 commit={commit} | profile=community+x-watcher", flush=True)
     except Exception:
         print("[BOOT] Could not read git commit.", flush=True)
 
@@ -291,7 +282,7 @@ def main():
         print("Error: DISCORD_TOKEN not found in environment variables.", flush=True)
         sys.exit(1)
 
-    if config.DISCORD_CHANNEL_ID == 0:
+    if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False) and config.DISCORD_CHANNEL_ID == 0:
         print(
             "Warning: DISCORD_CHANNEL_ID is not set. The bot will not be able to send alerts.",
             flush=True,
@@ -299,7 +290,8 @@ def main():
 
     _materialize_cookies_from_env()
     _print_startup_paths()
-    _hard_reset_token_alerts_once()
+    if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False):
+        _hard_reset_token_alerts_once()
 
     # Start the website server in a background thread (shares same process = same DB)
     web_thread = threading.Thread(target=_start_website_server, daemon=True, name="website-server")
@@ -332,8 +324,8 @@ def main():
 
         bot = BlockBrainBot()
         try:
-            print(f"Starting Velcor3... (attempt {attempt})", flush=True)
-            bot.run(config.DISCORD_TOKEN)
+            print(f"[DISCORD] connecting | attempt={attempt}", flush=True)
+            bot.run(config.DISCORD_TOKEN, log_level=logging.WARNING)
             # Normal/clean shutdown: stop restarting.
             break
         except Exception as e:
