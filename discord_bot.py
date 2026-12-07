@@ -47,15 +47,19 @@ from datetime import datetime, timedelta, timezone, time as dtime
 import asyncio
 import random
 import aiohttp
-import wallet_database
 import payment_database
 import payment_commands
-from trackers.eth_tracker import (
-    tracked_eth_wallets,
-    check_eth_block,
-    refresh_eth_usd_price,
-)
-from trackers.nft_pnl import PNL_VALID_CHAINS, get_wallet_pnl, format_pnl_embed
+if getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False):
+    import wallet_database
+    from trackers.eth_tracker import (
+        tracked_eth_wallets,
+        check_eth_block,
+        refresh_eth_usd_price,
+    )
+    from trackers.nft_pnl import get_wallet_pnl, format_pnl_embed
+else:
+    wallet_database = None
+    tracked_eth_wallets = {}
 from trackers.kolfi_tokens_client import (
     run_kolfi_feed_once,
     run_kolfi_leaderboard_once,
@@ -460,34 +464,37 @@ class BlockBrainBot(commands.Bot):
             chunk_guilds_at_startup=_chunk,
             max_messages=_max_msgs,
         )
-        _wc = int(getattr(config, "TWEET_WATCHER_SESSION_COUNT", 2))
-        _split = int(getattr(config, "TWEET_WATCHER_PROXY_SPLIT", 8))
-        # Probe total available sessions once to decide if we can safely split.
-        # This builds a full throwaway pool (one twikit client per session),
-        # so drop it immediately after counting — otherwise its curl transports
-        # linger in RAM alongside the real brain+watcher pools.
-        _probe = TwitterClient(label="probe")
-        _total = len(getattr(_probe, "_sessions", []) or [])
-        del _probe
-        import gc as _gc
-        _gc.collect()
-        if getattr(config, "TWEET_WATCHER_SEPARATE_POOL", True) and _total > _wc:
-            # Brain keeps the first (total - N) sessions; watcher reserves the last N.
-            self.twitter = TwitterClient(
-                session_slice=(0, _total - _wc), proxy_slice=(0, _split), label="brain"
-            )
-            self.twitter_watcher = TwitterClient(
-                session_slice=(_total - _wc, None), proxy_slice=(_split, 9999), label="watcher"
-            )
-            if not getattr(self.twitter_watcher, "_sessions", None):
-                print("⚠️ [Pool] Watcher loaded 0 sessions — falling back to shared Brain pool.")
-                self.twitter_watcher = self.twitter
+        if not getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False):
+            # No probe pool and no reserved Brain pool: TweetWatcher gets one
+            # client using the available sessions, cutting connections/RAM.
+            self.twitter_watcher = TwitterClient(label="watcher")
+            self.twitter = self.twitter_watcher
+            print("[Profile] Community + TweetWatcher; Brain X pool is disabled.")
         else:
-            if getattr(config, "TWEET_WATCHER_SEPARATE_POOL", True):
-                print(f"⚠️ [Pool] Only {_total} session(s) — too few to split; using one shared pool.")
-            self.twitter = TwitterClient(label="brain")
-            self.twitter_watcher = self.twitter
-        self.ai = AIAnalyzer()
+            _wc = int(getattr(config, "TWEET_WATCHER_SESSION_COUNT", 2))
+            _split = int(getattr(config, "TWEET_WATCHER_PROXY_SPLIT", 8))
+            # Probe total available sessions once to decide if we can safely split.
+            _probe = TwitterClient(label="probe")
+            _total = len(getattr(_probe, "_sessions", []) or [])
+            del _probe
+            import gc as _gc
+            _gc.collect()
+            if getattr(config, "TWEET_WATCHER_SEPARATE_POOL", True) and _total > _wc:
+                self.twitter = TwitterClient(
+                    session_slice=(0, _total - _wc), proxy_slice=(0, _split), label="brain"
+                )
+                self.twitter_watcher = TwitterClient(
+                    session_slice=(_total - _wc, None), proxy_slice=(_split, 9999), label="watcher"
+                )
+                if not getattr(self.twitter_watcher, "_sessions", None):
+                    print("⚠️ [Pool] Watcher loaded 0 sessions — falling back to shared Brain pool.")
+                    self.twitter_watcher = self.twitter
+            else:
+                if getattr(config, "TWEET_WATCHER_SEPARATE_POOL", True):
+                    print(f"⚠️ [Pool] Only {_total} session(s) — too few to split; using one shared pool.")
+                self.twitter = TwitterClient(label="brain")
+                self.twitter_watcher = self.twitter
+        self.ai = AIAnalyzer() if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False) else None
         self.current_scan_discoveries = 0
         self.total_processed_today = 0
         # Daily mints dedup: track URLs already posted today (reset each auto-feed run)
@@ -771,18 +778,30 @@ class BlockBrainBot(commands.Bot):
         database.seed_x_project_search_keywords_baseline()
         payment_database.init_db()
         guild_license.init_db()
-        # Initialize HVAs in DB if empty
-        existing = database.get_all_hvas()
-        if not existing:
-            print(f"📦 Initializing HVA list in database with {len(config.HVA_LIST)} accounts...")
-            for hva in config.HVA_LIST:
-                if not database.add_hva(hva):
-                    print(f"   ⚠️ Skipped blocklisted HVA seed: {hva}")
-        else:
-            print(f"📦 Loaded {len(existing)} HVAs from database.")
+        if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False):
+            existing = database.get_all_hvas()
+            if not existing:
+                print(f"📦 Initializing HVA list in database with {len(config.HVA_LIST)} accounts...")
+                for hva in config.HVA_LIST:
+                    if not database.add_hva(hva):
+                        print(f"   ⚠️ Skipped blocklisted HVA seed: {hva}")
+            else:
+                print(f"📦 Loaded {len(existing)} HVAs from database.")
         
-        await self.add_cog(BrainCommands(self))
+        if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False):
+            await self.add_cog(BrainCommands(self))
         await self.add_cog(WalletCommands(self))
+        if not getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False):
+            for command_name in (
+                "pnl",
+                "track_eth",
+                "list_wallets",
+                "remove_wallet",
+            ):
+                self.tree.remove_command(command_name)
+        if not getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False):
+            for command_name in ("active_mints", "daily_mints", "mints_status"):
+                self.tree.remove_command(command_name)
         await self.add_cog(PanelCommands(self))
         await self.add_cog(GuildLicenseCommands(self))
         await self.add_cog(VelcorFeatures(self))
@@ -790,9 +809,10 @@ class BlockBrainBot(commands.Bot):
         await setup_alpha_ping(self)
         from engagement_commands import setup as setup_engagement_commands
         await setup_engagement_commands(self)
-        from trackers.mint_feed_commands import setup as setup_mint_feed_commands
+        if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False):
+            from trackers.mint_feed_commands import setup as setup_mint_feed_commands
 
-        await setup_mint_feed_commands(self)
+            await setup_mint_feed_commands(self)
         await payment_commands.setup(self)
         self.add_view(VerificationView())
         self.add_view(CryptoPaymentView())
@@ -857,37 +877,42 @@ class BlockBrainBot(commands.Bot):
             )
         elif config.IPROYAL_API_TOKEN:
             print("    [IPRoyal] Traffic monitor not running: no Discord alert user IDs configured.")
-        self.monitor_twitter.start()
-        if getattr(config, "BRAIN_SCAN_STARTUP_CATCHUP", True):
-            self._brain_scan_startup_task = asyncio.create_task(self._brain_scan_startup_catchup())
-        self.trending_report.start()
-        self.daily_x_trending_task.start()
-        if config.ENABLE_X_PROJECT_SEARCH:
-            self.x_project_first_search_task.start()
-        if config.ENABLE_X_DAILY_RECAP:
-            self.x_daily_recap_task.start()
-        self.recalculate_hva_scores.start()
-        self.daily_mints_auto_feed.start()
-        if config.ENABLE_KOLFI_FEED and config.KOLFI_API_KEY:
+        if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False):
+            self.monitor_twitter.start()
+            if getattr(config, "BRAIN_SCAN_STARTUP_CATCHUP", True):
+                self._brain_scan_startup_task = asyncio.create_task(self._brain_scan_startup_catchup())
+            self.trending_report.start()
+            self.daily_x_trending_task.start()
+            if config.ENABLE_X_PROJECT_SEARCH:
+                self.x_project_first_search_task.start()
+            if config.ENABLE_X_DAILY_RECAP:
+                self.x_daily_recap_task.start()
+            self.recalculate_hva_scores.start()
+        else:
+            print("    [BrainScan] Removed from this deployment.")
+        if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False):
+            self.daily_mints_auto_feed.start()
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_KOLFI_FEED and config.KOLFI_API_KEY:
             self.kolfi_tokens_feed.start()
-        if config.ENABLE_KOLFI_LEADERBOARD and config.KOLFI_API_KEY and config.KOLFI_LEADERBOARD_CHANNEL_ID:
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_KOLFI_LEADERBOARD and config.KOLFI_API_KEY and config.KOLFI_LEADERBOARD_CHANNEL_ID:
             self.kolfi_leaderboard_daily.start()
         if (
-            config.ENABLE_KOLFI_DAILY_TOP_MOVERS
+            getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False)
+            and config.ENABLE_KOLFI_DAILY_TOP_MOVERS
             and config.KOLFI_API_KEY
             and config.KOLFI_DAILY_TOP_MOVERS_CHANNEL_ID
         ):
             self.kolfi_daily_top_movers.start()
-        if config.ENABLE_ESCALATION_DAILY_TOP_MOVERS and config.ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID:
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_ESCALATION_DAILY_TOP_MOVERS and config.ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID:
             # Daily finds digest now runs on a fixed interval (every 8 hours).
             self.escalation_daily_interval.start()
-        if getattr(config, "ENABLE_PERFORMANCE_RECAP", True):
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and getattr(config, "ENABLE_PERFORMANCE_RECAP", True):
             self.performance_recap_daily.start()
-        if config.ENABLE_MINTS_OVERVIEW and config.MINTS_OVERVIEW_CHANNEL_ID:
+        if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False) and config.ENABLE_MINTS_OVERVIEW and config.MINTS_OVERVIEW_CHANNEL_ID:
             self.mints_overview_feed.start()
 
         # Telegram calls bridge (user session; no bot)
-        if getattr(config, "ENABLE_TELEGRAM_CALLS", False):
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and getattr(config, "ENABLE_TELEGRAM_CALLS", False):
             if not self._telegram_calls_task:
                 self._telegram_calls_task = asyncio.create_task(run_telegram_calls_bridge(self))
                 def _tg_done(t: asyncio.Task):
@@ -908,28 +933,31 @@ class BlockBrainBot(commands.Bot):
                 )
 
         # CT Domain Watcher — independent of HVA scan, own channel
-        if config.ENABLE_CT_WATCHER and config.CT_WATCHER_CHANNEL_ID:
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_CT_WATCHER and config.CT_WATCHER_CHANNEL_ID:
             init_ct_db()
             self.ct_domain_watcher_task.start()
             print(f"    [CTWatcher] Enabled → channel {config.CT_WATCHER_CHANNEL_ID} | every {config.CT_POLL_MINUTES}m")
 
         # --- Wallet Tracker Initialization ---
-        wallet_database.init_db()
-        print("    [DB] Wallet database initialized.")
+        if getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False):
+            wallet_database.init_db()
+            print("    [DB] Wallet database initialized.")
 
         # Start ETH background tasks — NFTs only (tokens disabled)
-        self.loop.create_task(refresh_eth_usd_price(aiohttp.ClientSession()))
+        if getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False):
+            self.loop.create_task(refresh_eth_usd_price(aiohttp.ClientSession()))
         eth_t_id = 0  # ERC20 tokens disabled
         # Multi-guild wallet tracker: env channel + any licensed guild wallet channels.
         wallet_ids: List[int] = []
-        if getattr(config, "DISCORD_NFT_CHANNEL_ID", 0):
+        if getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False) and getattr(config, "DISCORD_NFT_CHANNEL_ID", 0):
             wallet_ids.append(int(config.DISCORD_NFT_CHANNEL_ID))
-        try:
-            for cid in guild_license.all_wallet_nft_channel_ids():
-                if cid and int(cid) not in wallet_ids:
-                    wallet_ids.append(int(cid))
-        except Exception:
-            pass
+        if getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False):
+            try:
+                for cid in guild_license.all_wallet_nft_channel_ids():
+                    if cid and int(cid) not in wallet_ids:
+                        wallet_ids.append(int(cid))
+            except Exception:
+                pass
         # Validate EVERY candidate channel and keep only the ones the bot can
         # actually reach. A single dead channel must NOT take the whole tracker
         # down (previously only the first id was checked).
@@ -947,7 +975,7 @@ class BlockBrainBot(commands.Bot):
                 if _first_ch is None:
                     _first_ch = ch
         eth_n_id = ",".join(str(x) for x in reachable_ids)
-        if eth_n_id:
+        if getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False) and eth_n_id:
             if True:
                 _wt_task = self.loop.create_task(check_eth_block(self, eth_t_id, eth_n_id))
 
@@ -972,14 +1000,16 @@ class BlockBrainBot(commands.Bot):
 
                 _wt_task.add_done_callback(_wt_done)
                 print(f"    [WalletTracker] ETH NFTs → {len(reachable_ids)} channel(s) (first: #{getattr(_first_ch, 'name', 'unknown')})")
-        else:
+        elif getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False):
             print(
                 f"    [WalletTracker] No reachable ETH NFT channel(s) — wallet tracker skipped "
                 f"(check DISCORD_NFT_CHANNEL_ID and bot permissions: View Channel, Send Messages, Embed Links)."
             )
+        else:
+            print("    [WalletTracker] Removed from this deployment.")
 
         # Live + hot mints (nftscan-style WebSocket feed or legacy getLogs poller)
-        if getattr(config, "ENABLE_NFTSCAN_LIVE_MINTS", True):
+        if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False) and getattr(config, "ENABLE_NFTSCAN_LIVE_MINTS", True):
             live_id = getattr(config, "LIVE_MINT_CHANNEL_ID", 0) or 0
             hot_id = getattr(config, "HOT_MINT_CHANNEL_ID", 0) or 0
             if live_id or hot_id:
@@ -1042,7 +1072,7 @@ class BlockBrainBot(commands.Bot):
                             f"    [SmartBuy] SMART_WALLET_BUY_CHANNEL_ID={smart_buy_id} not found — "
                             f"set channel ID in .env or disable ENABLE_MINT_SMART_WALLET_INTEL=0"
                         )
-        elif getattr(config, "ENABLE_ETH_LIVE_MINTS_POLLER", False):
+        elif getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False) and getattr(config, "ENABLE_ETH_LIVE_MINTS_POLLER", False):
             mints_id = config.DISCORD_MINTS_CHANNEL_ID
             radar_id = config.DISCORD_NEW_MINTS_CHANNEL_ID
             if mints_id:
@@ -1059,6 +1089,8 @@ class BlockBrainBot(commands.Bot):
                     print(
                         f"    [LiveMints] DISCORD_MINTS_CHANNEL_ID={mints_id} not found / no access."
                     )
+        else:
+            print("    [LiveMints] Removed from this deployment.")
 
     async def _resolve_configured_channel(self, cid: int, label: str):
         """Resolve an operator-configured channel id, reporting WHY it failed.
@@ -1119,32 +1151,35 @@ class BlockBrainBot(commands.Bot):
         print(f"{self._get_log_prefix()} Logged in as {self.user} (ID: {self.user.id})")
         print("------")
 
-        await self.rebuild_channel_caches()
-
-        print(f"📡 Channels loaded: {len(self.active_main_channels)} main, {len(self.active_escalation_channels)} escalation")
-        print(f"   Age-based: {len(self.new_projects_channels)} new (≤30d), {len(self.established_projects_channels)} established (31-130d)")
+        brain_enabled = getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False)
+        if brain_enabled:
+            await self.rebuild_channel_caches()
+            print(f"📡 Channels loaded: {len(self.active_main_channels)} main, {len(self.active_escalation_channels)} escalation")
+            print(f"   Age-based: {len(self.new_projects_channels)} new (≤30d), {len(self.established_projects_channels)} established (31-130d)")
+        else:
+            print("🪶 Lightweight profile active: community + TweetWatcher only.")
         # Discovery alerts route to the age-based channels (falling back to main).
         # If BOTH are empty, every discovery is silently discarded — surface that
         # loudly instead of letting scans run all day into the void.
-        if not self.new_projects_channels and not self.established_projects_channels:
+        if brain_enabled and not self.new_projects_channels and not self.established_projects_channels:
             print(
                 f"{self._get_log_prefix()} 🚨 NO DISCOVERY CHANNELS REACHABLE — brain-scan finds will be "
                 "DROPPED. Fix NEW_ACCS_CHANNEL_ID / OLDER_ACCS_CHANNEL_ID (or DISCORD_CHANNEL_ID) "
                 "and make sure the bot has 'View Channel' + 'Send Messages' there."
             )
         n_tw = len(getattr(self.twitter, "_sessions", None) or [])
-        if n_tw == 0:
+        if brain_enabled and n_tw == 0:
             print(
                 f"{self._get_log_prefix()} ⚠️ Twikit: no cookie sessions — HVA brain scan cannot call Twitter/X. "
                 f"Add `cookies.json` under DATA_DIR (`{DATA_DIR}`) on this host (export from a logged-in browser session)."
             )
-        elif getattr(self.twitter, "is_rate_limited", False):
+        elif brain_enabled and getattr(self.twitter, "is_rate_limited", False):
             ce = getattr(self.twitter, "cooldown_ends", None)
             print(
                 f"{self._get_log_prefix()} ⚠️ Twikit: session pool in cooldown until {ce} — "
                 "brain scan will skip until cookies/auth recover or cooldown expires."
             )
-        else:
+        elif brain_enabled:
             if getattr(config, "BRAIN_SCAN_USE_DAILY", True):
                 _hrs = ", ".join(f"{h:02d}:00 UTC" for h in getattr(config, "BRAIN_SCAN_DAILY_HOURS", [0, 6, 12, 18]))
                 _sched = f"at {_hrs}"
@@ -1152,28 +1187,29 @@ class BlockBrainBot(commands.Bot):
                 _sched = f"every {config.CHECK_INTERVAL_SECONDS}s"
             print(f"{self._get_log_prefix()} ✔ Twikit: {n_tw} cookie session(s) for brain scan ({_sched}).")
         print(f"👉 Try typing '!velcor3 ping' in your server to test responsiveness.")
-        if config.ENABLE_DAILY_MINTS_AUTO and config.DAILY_MINTS_AUTO_CHANNEL_ID:
+        if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False) and config.ENABLE_DAILY_MINTS_AUTO and config.DAILY_MINTS_AUTO_CHANNEL_ID:
             print(
                 f"   📅 Daily Mints auto: {config.DAILY_MINTS_AUTO_TIME} UTC → channel {config.DAILY_MINTS_AUTO_CHANNEL_ID} "
                 f"(scope={config.DAILY_MINTS_AUTO_SCOPE}, limit={config.DAILY_MINTS_AUTO_LIMIT})"
             )
-        if config.ENABLE_KOLFI_FEED and config.KOLFI_API_KEY:
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_KOLFI_FEED and config.KOLFI_API_KEY:
             print(
                 f"   📡 Token alerts feed: every {config.KOLFI_POLL_MINUTES}m → low / 100K+ / 1M+ channels "
                 f"({config.KOLFI_CHANNEL_LOW_ID}, {config.KOLFI_CHANNEL_100K_ID}, {config.KOLFI_CHANNEL_1M_ID})"
             )
-        elif config.ENABLE_KOLFI_FEED and not config.KOLFI_API_KEY:
+        elif getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_KOLFI_FEED and not config.KOLFI_API_KEY:
             print("   ⚠️ Token alerts feed enabled but KOLFI_API_KEY is empty — set it in .env")
-        if config.ENABLE_KOLFI_LEADERBOARD and config.KOLFI_API_KEY and config.KOLFI_LEADERBOARD_CHANNEL_ID:
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_KOLFI_LEADERBOARD and config.KOLFI_API_KEY and config.KOLFI_LEADERBOARD_CHANNEL_ID:
             _lb_win = format_kolfi_leaderboard_window(float(config.KOLFI_LEADERBOARD_MAX_CALL_AGE_HOURS))
             print(
                 f"   📈 Kolfi ATH leaderboard: daily {config.KOLFI_LEADERBOARD_TIME_UTC} UTC → channel {config.KOLFI_LEADERBOARD_CHANNEL_ID} "
                 f"(top {config.KOLFI_LEADERBOARD_TOP_N}, first call in {_lb_win} · by ATH)"
             )
-        elif config.ENABLE_KOLFI_LEADERBOARD and not config.KOLFI_LEADERBOARD_CHANNEL_ID:
+        elif getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_KOLFI_LEADERBOARD and not config.KOLFI_LEADERBOARD_CHANNEL_ID:
             print("   ⚠️ ENABLE_KOLFI_LEADERBOARD=1 but KOLFI_LEADERBOARD_CHANNEL_ID is not set")
         if (
-            config.ENABLE_KOLFI_DAILY_TOP_MOVERS
+            getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False)
+            and config.ENABLE_KOLFI_DAILY_TOP_MOVERS
             and config.KOLFI_API_KEY
             and config.KOLFI_DAILY_TOP_MOVERS_CHANNEL_ID
         ):
@@ -1181,17 +1217,17 @@ class BlockBrainBot(commands.Bot):
                 f"   🏁 Our alerts · 24h top %% recap: {config.KOLFI_DAILY_TOP_MOVERS_TIME_UTC} UTC → "
                 f"channel {config.KOLFI_DAILY_TOP_MOVERS_CHANNEL_ID} (top {config.KOLFI_DAILY_TOP_MOVERS_TOP_N})"
             )
-        elif config.ENABLE_KOLFI_DAILY_TOP_MOVERS and not config.KOLFI_DAILY_TOP_MOVERS_CHANNEL_ID:
+        elif getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_KOLFI_DAILY_TOP_MOVERS and not config.KOLFI_DAILY_TOP_MOVERS_CHANNEL_ID:
             print("   ⚠️ ENABLE_KOLFI_DAILY_TOP_MOVERS=1 but KOLFI_DAILY_TOP_MOVERS_CHANNEL_ID is not set")
-        if config.ENABLE_ESCALATION_DAILY_TOP_MOVERS and config.ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID:
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_ESCALATION_DAILY_TOP_MOVERS and config.ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID:
             print(
                 f"   📣 Daily finds (rolling 24h UTC): every 8h → "
                 f"channel {config.ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID} "
                 f"(up to {config.ESCALATION_DAILY_TOP_MOVERS_TOP_N})"
             )
-        elif config.ENABLE_ESCALATION_DAILY_TOP_MOVERS and not config.ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID:
+        elif getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and config.ENABLE_ESCALATION_DAILY_TOP_MOVERS and not config.ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID:
             print("   ⚠️ ENABLE_ESCALATION_DAILY_TOP_MOVERS=1 but ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID is not set")
-        if getattr(config, "ENABLE_PERFORMANCE_RECAP", True):
+        if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False) and getattr(config, "ENABLE_PERFORMANCE_RECAP", True):
             recap_ch = int(getattr(config, "PERFORMANCE_RECAP_CHANNEL_ID", 0) or 0) or int(
                 getattr(config, "ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID", 0) or 0
             )
@@ -1202,14 +1238,14 @@ class BlockBrainBot(commands.Bot):
                 )
             else:
                 print("   ⚠️ ENABLE_PERFORMANCE_RECAP=1 but no recap channel configured")
-        if config.ENABLE_MINTS_OVERVIEW and config.MINTS_OVERVIEW_CHANNEL_ID:
+        if getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False) and config.ENABLE_MINTS_OVERVIEW and config.MINTS_OVERVIEW_CHANNEL_ID:
             print(
                 f"   📊 Mints Overview: every {config.MINTS_OVERVIEW_POLL_MINUTES}m "
                 f"→ channel {config.MINTS_OVERVIEW_CHANNEL_ID} (top {config.MINTS_OVERVIEW_TOP_N})"
             )
-        elif config.ENABLE_MINTS_OVERVIEW and not config.MINTS_OVERVIEW_CHANNEL_ID:
+        elif getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False) and config.ENABLE_MINTS_OVERVIEW and not config.MINTS_OVERVIEW_CHANNEL_ID:
             print("   ⚠️ ENABLE_MINTS_OVERVIEW=1 but MINTS_OVERVIEW_CHANNEL_ID is not set")
-        if config.ENABLE_X_DAILY_RECAP:
+        if brain_enabled and config.ENABLE_X_DAILY_RECAP:
             bits = []
             if config.X_DAILY_RECAP_POST_TOKENS:
                 bits.append(f"Solana movers (needs KOLFI)" if not config.KOLFI_API_KEY else "Solana movers")
@@ -1223,12 +1259,14 @@ class BlockBrainBot(commands.Bot):
                 print("   ⚠️ X recap token post enabled but KOLFI_API_KEY is empty — token tweet will be skipped")
 
         # Load Tracked Wallets
-        eth_wallets = wallet_database.get_wallets_by_chain("ETH")
-        tracked_eth_wallets.update(eth_wallets)
-        print(f"    [*] Loaded {len(eth_wallets)} ETH whale wallet(s) for real-time tracking.")
+        if getattr(config, "ENABLE_WALLET_TRACKER_FEATURE", False):
+            eth_wallets = wallet_database.get_wallets_by_chain("ETH")
+            tracked_eth_wallets.update(eth_wallets)
+            print(f"    [*] Loaded {len(eth_wallets)} ETH whale wallet(s) for real-time tracking.")
 
         if (
-            config.ENABLE_KOLFI_LEADERBOARD
+            getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False)
+            and config.ENABLE_KOLFI_LEADERBOARD
             and config.KOLFI_API_KEY
             and config.KOLFI_LEADERBOARD_CHANNEL_ID
             and not self._kolfi_leaderboard_boot
@@ -1238,7 +1276,8 @@ class BlockBrainBot(commands.Bot):
 
         # Boot-post top movers once (daily loop runs at configured UTC time)
         if (
-            config.ENABLE_KOLFI_DAILY_TOP_MOVERS
+            getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False)
+            and config.ENABLE_KOLFI_DAILY_TOP_MOVERS
             and config.KOLFI_API_KEY
             and config.KOLFI_DAILY_TOP_MOVERS_CHANNEL_ID
             and not self._kolfi_top_movers_boot
@@ -1247,7 +1286,8 @@ class BlockBrainBot(commands.Bot):
             asyncio.create_task(self._run_kolfi_top_movers_post())
 
         if (
-            config.ENABLE_ESCALATION_DAILY_TOP_MOVERS
+            getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False)
+            and config.ENABLE_ESCALATION_DAILY_TOP_MOVERS
             and config.ESCALATION_DAILY_TOP_MOVERS_CHANNEL_ID
             and not self._escalation_daily_boot
         ):
@@ -1258,7 +1298,8 @@ class BlockBrainBot(commands.Bot):
 
         # Boot-post daily mints once on startup (scheduled loop runs at configured UTC time)
         if (
-            config.ENABLE_DAILY_MINTS_AUTO
+            getattr(config, "ENABLE_LIVE_MINTS_FEATURE", False)
+            and config.ENABLE_DAILY_MINTS_AUTO
             and config.DAILY_MINTS_AUTO_CHANNEL_ID
             and not self._daily_mints_boot
         ):
@@ -1292,15 +1333,10 @@ class BlockBrainBot(commands.Bot):
                     print(f"[X] Slash sync error: {e}")
 
         # Manually trigger trending report on startup safely
-        await asyncio.sleep(2)
-        if not self.trending_report.is_running():
-            self.trending_report.start()
-        else:
-            # If already running, just trigger one execution now
-            try:
-                # Force the task to run once now
-                pass 
-            except: pass
+        if brain_enabled:
+            await asyncio.sleep(2)
+            if not self.trending_report.is_running():
+                self.trending_report.start()
 
     async def on_message(self, message: discord.Message):
         if message.author.bot:

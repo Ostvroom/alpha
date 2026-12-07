@@ -260,6 +260,15 @@ X_DAILY_RECAP_TIME_UTC = os.getenv("X_DAILY_RECAP_TIME_UTC", "12:00").strip() or
 def _env_flag(name: str, default: str = "1") -> bool:
     return os.getenv(name, default).strip().lower() not in ("0", "false", "no", "off")
 
+# This deployment is intentionally the lightweight community + TweetWatcher
+# bot. The retired scanners remain behind explicit opt-in flags so their code
+# and historical data can be moved to a separate alerts service later without
+# any chance of starting here by accident.
+ENABLE_BRAIN_SCAN_FEATURE = _env_flag("ENABLE_BRAIN_SCAN_FEATURE", "0")
+ENABLE_WALLET_TRACKER_FEATURE = _env_flag("ENABLE_WALLET_TRACKER_FEATURE", "0")
+ENABLE_LIVE_MINTS_FEATURE = _env_flag("ENABLE_LIVE_MINTS_FEATURE", "0")
+ENABLE_AUXILIARY_ALERT_FEEDS = _env_flag("ENABLE_AUXILIARY_ALERT_FEEDS", "0")
+
 X_DAILY_RECAP_POST_TOKENS = _env_flag("X_DAILY_RECAP_POST_TOKENS", "1")
 X_DAILY_RECAP_POST_FINDS = _env_flag("X_DAILY_RECAP_POST_FINDS", "1")
 try:
