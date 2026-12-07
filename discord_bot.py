@@ -726,6 +726,35 @@ class BlockBrainBot(commands.Bot):
         if score >= 20: return "C", "💫"
         return "D", "🌱"
 
+    async def _sync_application_commands(self) -> None:
+        """Publish slash commands after setup_hook registers every cog."""
+        if self._slash_tree_synced:
+            return
+
+        synced_any = False
+        guild_id = getattr(config, "DISCORD_GUILD_ID", None)
+        if guild_id:
+            try:
+                guild = Object(id=int(guild_id))
+                self.tree.copy_global_to(guild=guild)
+                synced = await self.tree.sync(guild=guild)
+                print(f"[DISCORD] slash commands={len(synced or [])} | scope=guild:{guild_id}")
+                synced_any = True
+            except Exception as error:
+                print(
+                    f"[DISCORD] guild slash sync failed | guild={guild_id} | "
+                    f"{type(error).__name__}: {error}"
+                )
+
+        try:
+            synced = await self.tree.sync()
+            print(f"[DISCORD] slash commands={len(synced or [])} | scope=global")
+            synced_any = True
+        except Exception as error:
+            print(f"[DISCORD] global slash sync failed | {type(error).__name__}: {error}")
+
+        self._slash_tree_synced = synced_any
+
     async def setup_hook(self):
         # Fire-and-forget proxy pool health probe (read-only; logs "X/N alive").
         try:
@@ -814,6 +843,8 @@ class BlockBrainBot(commands.Bot):
         if _claim_roles_view.children:
             self.add_view(_claim_roles_view)
         register_claim_role_views(self)
+        # Do not make command registration wait for unrelated on_ready work.
+        await self._sync_application_commands()
         if getattr(config, "TWEET_WATCHER_ENABLED", False) and config.TWEET_WATCHER_CHANNEL_ID:
             self.tweet_watcher_task.start()
             _watch_count = len(database.list_tweet_watcher_handles())
@@ -1254,27 +1285,9 @@ class BlockBrainBot(commands.Bot):
         if getattr(config, "ENABLE_INVITE_REFERRALS", True):
             await self._refresh_invite_cache()
 
-        # Slash sync once (cogs are registered only in setup_hook — do not add_cog again here)
+        # Retry after connecting only if setup_hook could not publish commands.
         if not self._slash_tree_synced:
-            self._slash_tree_synced = True
-            try:
-                if config.DISCORD_GUILD_ID:
-                    guild = Object(id=int(config.DISCORD_GUILD_ID))
-                    self.tree.copy_global_to(guild=guild)
-                    synced = await self.tree.sync(guild=guild)
-                    n = len(synced) if synced is not None else 0
-                    print(f"[*] Slash commands synced to guild {config.DISCORD_GUILD_ID} ({n} command(s)).")
-                synced_g = await self.tree.sync()
-                n_g = len(synced_g) if synced_g is not None else 0
-                print(
-                    f"[*] Global slash sync ({n_g} command(s)) — `/alerts` & `/owner_license` work in every server."
-                )
-            except Exception as e:
-                # 403/Missing Access just means the bot lacks the applications.commands
-                # scope in a server — expected and not actionable, so don't log it.
-                msg = str(e)
-                if "403" not in msg and "Missing Access" not in msg and "50001" not in msg:
-                    print(f"[X] Slash sync error: {e}")
+            await self._sync_application_commands()
 
         # Manually trigger trending report on startup safely
         if brain_enabled:
@@ -4692,33 +4705,68 @@ class WalletCommands(commands.Cog):
         except Exception as e:
             await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
 
+    @commands.command(name="test_watch_x")
+    @commands.has_permissions(manage_guild=True)
+    async def test_watch_x_prefix(self, ctx: commands.Context, handle: Optional[str] = None):
+        """Prefix fallback for deployments where slash sync is unavailable."""
+        try:
+            from trackers.tweet_watcher import post_latest_for_handle
+
+            async with ctx.typing():
+                ok, msg = await post_latest_for_handle(
+                    self.bot,
+                    self.bot.twitter_watcher,
+                    handle=handle,
+                    update_state=False,
+                    fallback_twitter_client=self.bot.twitter,
+                )
+            await ctx.reply(f"{'✅' if ok else '❌'} {msg}", mention_author=False)
+        except Exception as error:
+            await ctx.reply(f"❌ Error: {error}", mention_author=False)
+
 
     @app_commands.command(name="x_session_health", description="Show X/Twikit session health and degraded mode")
     async def x_session_health(self, interaction: Interaction):
         try:
-            tw = getattr(self.bot, "twitter", None)
-            if not tw or not hasattr(tw, "session_health_snapshot"):
+            text = self._x_session_health_text()
+            if text is None:
                 await interaction.response.send_message("X session health is unavailable.", ephemeral=True)
                 return
-            rows = tw.session_health_snapshot()
-            degraded = tw.degraded_mode_summary() if hasattr(tw, "degraded_mode_summary") else "unknown"
-            lines = [f"Degraded mode: `{degraded}`"]
-            now = time.time()
-            for row in rows[:10]:
-                backoff = max(0, int(float(row.get("backoff_until_ts") or 0.0) - now))
-                status = "blocked" if row.get("rate_limited") else (f"backoff {backoff}s" if backoff > 0 else "ready")
-                reason = str(row.get("last_failure_reason") or "")
-                if len(reason) > 60:
-                    reason = reason[:57] + "..."
-                lines.append(
-                    f"`{row['health_score']:>4}` {status} "
-                    f"ok={row['success_count']} fail={row['failure_count']} "
-                    f"{row['label']}"
-                    + (f" | {reason}" if reason else "")
-                )
-            await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
+            await interaction.response.send_message(text, ephemeral=True)
         except Exception as e:
-            await interaction.response.send_message(f"âŒ Error: {e}", ephemeral=True)
+            await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
+
+    def _x_session_health_text(self) -> Optional[str]:
+        tw = getattr(self.bot, "twitter_watcher", None) or getattr(self.bot, "twitter", None)
+        if not tw or not hasattr(tw, "session_health_snapshot"):
+            return None
+        rows = tw.session_health_snapshot()
+        degraded = tw.degraded_mode_summary() if hasattr(tw, "degraded_mode_summary") else "unknown"
+        lines = [f"Degraded mode: `{degraded}`"]
+        now = time.time()
+        for row in rows[:10]:
+            backoff = max(0, int(float(row.get("backoff_until_ts") or 0.0) - now))
+            status = "blocked" if row.get("rate_limited") else (f"backoff {backoff}s" if backoff > 0 else "ready")
+            reason = str(row.get("last_failure_reason") or "")
+            if len(reason) > 60:
+                reason = reason[:57] + "..."
+            lines.append(
+                f"`{row['health_score']:>4}` {status} "
+                f"ok={row['success_count']} fail={row['failure_count']} "
+                f"{row['label']}"
+                + (f" | {reason}" if reason else "")
+            )
+        return "\n".join(lines)[:1900]
+
+    @commands.command(name="x_session_health")
+    @commands.has_permissions(manage_guild=True)
+    async def x_session_health_prefix(self, ctx: commands.Context):
+        """Prefix fallback for deployments where slash sync is unavailable."""
+        try:
+            text = self._x_session_health_text()
+            await ctx.reply(text or "X session health is unavailable.", mention_author=False)
+        except Exception as error:
+            await ctx.reply(f"❌ Error: {error}", mention_author=False)
 
 
     @app_commands.command(name="clean_channel", description="Admin: delete recent messages from a channel")
