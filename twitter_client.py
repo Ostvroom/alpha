@@ -5,6 +5,7 @@ import random
 import re
 from twikit import Client
 import config
+from runtime_log import event
 from datetime import datetime, timezone, timedelta
 import time
 from typing import Any, Optional
@@ -375,10 +376,10 @@ async def log_all_proxy_health(timeout: float = 22.0):
     try:
         proxies = list(dict.fromkeys(config.get_proxies() or []))
     except Exception as e:
-        print(f"[ProxyHealth] could not load proxies: {e}", flush=True)
+        event("PROXY", "HEALTH_CHECK", status="failed", reason=f"proxy configuration could not be loaded: {e}")
         return
     if not proxies:
-        print("[ProxyHealth] no proxies configured", flush=True)
+        event("PROXY", "HEALTH_CHECK", status="skipped", reason="no proxies configured")
         return
     try:
         from curl_cffi import requests as _creq
@@ -401,7 +402,7 @@ async def log_all_proxy_health(timeout: float = 22.0):
             *[loop.run_in_executor(None, _ping, p) for p in proxies]
         )
     except Exception as e:
-        print(f"[ProxyHealth] probe error: {e}", flush=True)
+        event("PROXY", "HEALTH_CHECK", status="failed", reason=f"probe execution failed: {e}")
         return
     alive = sum(1 for r in results if r)
     total = len(proxies)
@@ -409,8 +410,21 @@ async def log_all_proxy_health(timeout: float = 22.0):
     # out on any given probe is normal — NOT dead. Only raise the replace flag
     # when the pool is genuinely degraded (<70% reachable), so the log doesn't
     # cry wolf and push the operator to swap healthy-but-slow proxies.
-    status = "DEGRADED" if (total and alive < 0.7 * total) else "OK"
-    print(f"[PROXY] health={alive}/{total} reachable | status={status}", flush=True)
+    status = "degraded" if (total and alive < 0.7 * total) else "ok"
+    event(
+        "PROXY",
+        "HEALTH_CHECK",
+        status=status,
+        reachable=alive,
+        total=total,
+        minimum_healthy=f"{max(1, int(total * 0.7 + 0.999))}/{total}",
+        timeout=f"{timeout:g}s",
+        explanation=(
+            "pool is ready"
+            if status == "ok"
+            else "too few proxies answered; X requests may be deferred until the next cycle"
+        ),
+    )
 
 
 class TwitterClient:

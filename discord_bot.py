@@ -54,6 +54,7 @@ from server_panels import (
 import guild_license
 from guild_alerts_commands import GuildLicenseCommands
 from velcor_features import VelcorFeatures, PingRolesView, register_claim_role_views
+from runtime_log import event
 
 BRAND_NAME = "Velcor3"
 
@@ -738,20 +739,33 @@ class BlockBrainBot(commands.Bot):
                 guild = Object(id=int(guild_id))
                 self.tree.copy_global_to(guild=guild)
                 synced = await self.tree.sync(guild=guild)
-                print(f"[DISCORD] slash commands={len(synced or [])} | scope=guild:{guild_id}")
+                event("DISCORD", "COMMAND_SYNC", status="ok", scope="guild", guild_id=guild_id, commands=len(synced or []))
                 synced_any = True
             except Exception as error:
-                print(
-                    f"[DISCORD] guild slash sync failed | guild={guild_id} | "
-                    f"{type(error).__name__}: {error}"
+                event(
+                    "DISCORD",
+                    "COMMAND_SYNC",
+                    status="skipped",
+                    scope="guild",
+                    guild_id=guild_id,
+                    reason="bot cannot access this configured guild",
+                    fallback="global commands will still be synced",
+                    detail=f"{type(error).__name__}: {error}",
                 )
 
         try:
             synced = await self.tree.sync()
-            print(f"[DISCORD] slash commands={len(synced or [])} | scope=global")
+            event("DISCORD", "COMMAND_SYNC", status="ok", scope="global", commands=len(synced or []))
             synced_any = True
         except Exception as error:
-            print(f"[DISCORD] global slash sync failed | {type(error).__name__}: {error}")
+            event(
+                "DISCORD",
+                "COMMAND_SYNC",
+                status="failed",
+                scope="global",
+                reason="Discord rejected command publication; prefix commands remain available",
+                detail=f"{type(error).__name__}: {error}",
+            )
 
         self._slash_tree_synced = synced_any
 
@@ -821,10 +835,10 @@ class BlockBrainBot(commands.Bot):
             engagement.init_db()
             sync_error = staking_sync_configuration_error()
             if sync_error:
-                print(f"[COMMUNITY] staking sync=OFF | reason={sync_error}")
+                event("COMMUNITY", "STAKING_SYNC", status="disabled", reason=sync_error)
             else:
                 queued_scores = engagement.queue_all_staking_scores()
-                print(f"[COMMUNITY] staking sync=ON | queued profiles={queued_scores}")
+                event("COMMUNITY", "STAKING_SYNC", status="ready", queued_profiles=queued_scores)
             self.add_view(TweetEngageView())
             if engagement.LOG_ENABLED and engagement.LOG_CHANNEL_ID:
                 # Honour the configured flush cadence before starting.
@@ -832,12 +846,15 @@ class BlockBrainBot(commands.Bot):
                     seconds=max(5, int(engagement.LOG_FLUSH_SECONDS))
                 )
                 self.engagement_log_flush.start()
-                print(
-                    f"[COMMUNITY] engagement log=ON | channel={engagement.LOG_CHANNEL_ID} "
-                    f"| flush={engagement.LOG_FLUSH_SECONDS}s"
+                event(
+                    "COMMUNITY",
+                    "ENGAGEMENT_LOG",
+                    status="ready",
+                    channel_id=engagement.LOG_CHANNEL_ID,
+                    flush_every=f"{engagement.LOG_FLUSH_SECONDS}s",
                 )
         except Exception as e:
-            print(f"[COMMUNITY] engagement setup failed: {type(e).__name__}: {e}")
+            event("COMMUNITY", "SETUP", status="failed", detail=f"{type(e).__name__}: {e}")
         # Legacy button panels (old messages); new panels use ClaimRolesView dropdown
         _claim_roles_view = PingRolesView()
         if _claim_roles_view.children:
@@ -849,19 +866,38 @@ class BlockBrainBot(commands.Bot):
             self.tweet_watcher_task.start()
             _watch_count = len(database.list_tweet_watcher_handles())
             _watch_sessions = len(getattr(self.twitter_watcher, "_sessions", []) or [])
-            print(
-                f"[X] watcher=ON | accounts={_watch_count} | interval={config.TWEET_WATCHER_INTERVAL_MIN}m "
-                f"| channel={config.TWEET_WATCHER_CHANNEL_ID} | sessions={_watch_sessions} "
-                f"| proxies={len(getattr(self.twitter_watcher, '_all_proxies', []) or [])}"
+            event(
+                "X-WATCHER",
+                "SCHEDULE",
+                status="ready",
+                accounts=_watch_count,
+                every=f"{config.TWEET_WATCHER_INTERVAL_MIN}m",
+                channel_id=config.TWEET_WATCHER_CHANNEL_ID,
+                sessions=_watch_sessions,
+                proxies=len(getattr(self.twitter_watcher, "_all_proxies", []) or []),
+                first_check=f"after Discord is ready + {getattr(config, 'TWEET_WATCHER_STARTUP_DELAY_SEC', 5)}s",
             )
         else:
             _watch_reason = "disabled" if not getattr(config, "TWEET_WATCHER_ENABLED", False) else "channel not configured"
-            print(f"[X] watcher=OFF | reason={_watch_reason}")
+            event("X-WATCHER", "SCHEDULE", status="disabled", reason=_watch_reason)
         if config.IPROYAL_API_TOKEN and config.IPROYAL_ALERT_USER_IDS:
             self.iproyal_balance_task.start()
-            print(f"[PROXY] balance monitor=ON | interval={config.IPROYAL_BALANCE_CHECK_HOURS:g}h")
+            event(
+                "PROXY",
+                "BALANCE_MONITOR",
+                status="ready",
+                provider="IPRoyal",
+                every=f"{config.IPROYAL_BALANCE_CHECK_HOURS:g}h",
+                notification="Discord DM",
+            )
         elif config.IPROYAL_API_TOKEN:
-            print("[PROXY] balance monitor=OFF | reason=no Discord DM recipient configured")
+            event(
+                "PROXY",
+                "BALANCE_MONITOR",
+                status="disabled",
+                provider="IPRoyal",
+                reason="no Discord DM recipient is configured",
+            )
         if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False):
             self.monitor_twitter.start()
             if getattr(config, "BRAIN_SCAN_STARTUP_CATCHUP", True):
@@ -1127,7 +1163,14 @@ class BlockBrainBot(commands.Bot):
                     pass
 
     async def on_ready(self):
-        print(f"[READY] Discord connected as {self.user} | profile=community+x-watcher")
+        event(
+            "BOOT",
+            "READY",
+            status="online",
+            discord_user=self.user,
+            guilds=len(self.guilds),
+            profile="community+x-watcher",
+        )
 
         brain_enabled = getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False)
         if brain_enabled:
@@ -1623,13 +1666,27 @@ class BlockBrainBot(commands.Bot):
         return False
 
     async def on_command(self, ctx):
-        print(f"{self._get_log_prefix()} 🤖 [COMMAND] {ctx.author}: {ctx.message.content}")
+        event(
+            "DISCORD",
+            "PREFIX_COMMAND",
+            status="received",
+            command=getattr(getattr(ctx, "command", None), "qualified_name", "unknown"),
+            guild_id=getattr(getattr(ctx, "guild", None), "id", "dm"),
+            channel_id=getattr(getattr(ctx, "channel", None), "id", "unknown"),
+        )
 
     async def on_command_error(self, ctx, error):
         """Global error handler for commands."""
-        print(f"{self._get_log_prefix()} ❌ Command Error from {ctx.author}: {error}")
         if isinstance(error, commands.CommandNotFound):
             return # Ignore unknown commands
+        event(
+            "DISCORD",
+            "PREFIX_COMMAND",
+            status="failed",
+            command=getattr(getattr(ctx, "command", None), "qualified_name", "unknown"),
+            error_type=type(error).__name__,
+            detail=error,
+        )
         try:
             await ctx.send(f"❌ **Bot Error:** {str(error)}")
         except: pass
@@ -2875,10 +2932,14 @@ class BlockBrainBot(commands.Bot):
                 self.twitter_watcher,
                 fallback_twitter_client=fallback,
             )
-            if posted:
-                print(f"[X] posted={posted} new tweet(s)")
         except Exception as e:
-            print(f"[X] watcher cycle failed: {type(e).__name__}: {e}")
+            event(
+                "X-WATCHER",
+                "CYCLE_END",
+                status="failed",
+                reason="unexpected cycle error; no last_seen state was advanced for unsent posts",
+                detail=f"{type(e).__name__}: {e}",
+            )
         finally:
             if _shared_pool:
                 self._end_twitter_job("TweetWatcher")
@@ -2897,7 +2958,13 @@ class BlockBrainBot(commands.Bot):
 
             await check_and_notify(self)
         except Exception as exc:
-            print(f"[PROXY] balance check failed: {type(exc).__name__}: {exc}")
+            event(
+                "PROXY",
+                "BALANCE_CHECK",
+                status="failed",
+                provider="IPRoyal",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
 
     @iproyal_balance_task.before_loop
     async def before_iproyal_balance_task(self):

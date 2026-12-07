@@ -17,6 +17,7 @@ from discord.ui import View, Button
 
 import config
 import database
+from runtime_log import event
 
 
 _TWITTER_BLUE = 0x1D9BF0
@@ -527,9 +528,14 @@ def _record_handle_failure(handle: str) -> None:
     st["fails"] = float(st.get("fails", 0)) + 1
     if st["fails"] >= _fail_threshold():
         st["until"] = time.time() + _quarantine_sec()
-        print(
-            f"[TweetWatcher] ⏸️ @{handle} quarantined for {int(_quarantine_sec())}s "
-            f"after {int(st['fails'])} consecutive failures."
+        event(
+            "X-WATCHER",
+            "ACCOUNT_QUARANTINE",
+            status="active",
+            account=f"@{handle}",
+            failures=int(st["fails"]),
+            retry_in=f"{int(_quarantine_sec())}s",
+            explanation="account resolution failed repeatedly; other watched accounts continue normally",
         )
 
 
@@ -591,7 +597,14 @@ async def _fetch_recent_tweets(
                 )
 
         if not user_id:
-            print(f"[X] @{handle} check failed | account could not be resolved")
+            event(
+                "X-WATCHER",
+                "FETCH_ATTEMPT",
+                status="failed",
+                account=f"@{handle}",
+                stage="resolve_account",
+                reason="X account ID could not be resolved",
+            )
             return []
 
         _log(f"[TweetWatcher] @{screen_name} resolved to uid {user_id}", verbose=True)
@@ -604,7 +617,14 @@ async def _fetch_recent_tweets(
     except Exception as e:
         if _is_transport_error(e):
             raise TweetWatcherTransportError(str(e)) from e
-        print(f"[X] @{handle} check failed: {type(e).__name__}: {e}")
+        event(
+            "X-WATCHER",
+            "FETCH_ATTEMPT",
+            status="failed",
+            account=f"@{handle}",
+            stage="fetch_timeline",
+            detail=f"{type(e).__name__}: {e}",
+        )
         return []
 
 
@@ -773,7 +793,7 @@ async def check_watched_accounts(
     started_at = time.monotonic()
     _log(f"[TweetWatcher] Starting check - channel={ch_id}, role={r_id}, interval={interval}min", verbose=True)
     if not ch_id:
-        print("[X] watcher cycle skipped | channel not configured")
+        event("X-WATCHER", "CYCLE_END", status="skipped", reason="destination channel is not configured")
         return 0
 
     if channel is None:
@@ -783,18 +803,53 @@ async def check_watched_accounts(
                 channel = await bot.fetch_channel(ch_id)
                 _log(f"[TweetWatcher] Fetched channel: #{getattr(channel, 'name', ch_id)}", verbose=True)
             except Exception as e:
-                print(f"[X] watcher cycle skipped | channel={ch_id} unavailable: {e}")
+                event(
+                    "X-WATCHER",
+                    "CYCLE_END",
+                    status="skipped",
+                    channel_id=ch_id,
+                    reason="destination channel is unavailable",
+                    detail=f"{type(e).__name__}: {e}",
+                )
                 return 0
 
     missing_permissions = _missing_post_permissions(channel)
     if missing_permissions:
-        print(f"[X] watcher cycle skipped | {_channel_permission_error(channel, missing_permissions)}")
+        event(
+            "X-WATCHER",
+            "CYCLE_END",
+            status="skipped",
+            channel_id=ch_id,
+            reason="destination channel permissions are incomplete",
+            missing_permissions=", ".join(missing_permissions),
+            action="allow these permissions for the bot role in the destination channel",
+        )
         return 0
 
     watched = database.list_tweet_watcher_handles()
     _log(f"[TweetWatcher] Watching {len(watched)} account(s): {[w['handle'] for w in watched]}", verbose=True)
     if not watched:
+        event("X-WATCHER", "CYCLE_END", status="skipped", reason="watch list is empty")
         return 0
+
+    stats = {
+        "checked": 0,
+        "deferred": 0,
+        "quarantined": 0,
+        "no_new": 0,
+        "posted": 0,
+        "post_failed": 0,
+    }
+    event(
+        "X-WATCHER",
+        "CYCLE_START",
+        status="running",
+        accounts=len(watched),
+        channel_id=ch_id,
+        fetch_limit=_fetch_count(),
+        account_timeout=f"{_handle_timeout_sec():g}s",
+        last_seen_policy="advance only after a successful Discord post",
+    )
 
     posted = 0
     for entry in watched:
@@ -804,12 +859,24 @@ async def check_watched_accounts(
         _log(f"[TweetWatcher] Checking @{handle} - last_seen={last_seen or 'none'}", verbose=True)
 
         if _is_quarantined(handle):
+            stats["quarantined"] += 1
+            event(
+                "X-WATCHER",
+                "ACCOUNT_RESULT",
+                status="skipped",
+                account=f"@{handle}",
+                reason="temporary quarantine after repeated account-level failures",
+                retry_in=f"{_quarantine_remaining(handle)}s",
+                last_seen="unchanged",
+            )
             _log(
                 f"[TweetWatcher] ⏸️ Skipping @{handle} (quarantined, "
                 f"{_quarantine_remaining(handle)}s remaining).",
                 verbose=True,
             )
             continue
+
+        stats["checked"] += 1
 
         async def _fetch_with_timeout(client):
             return await asyncio.wait_for(
@@ -820,16 +887,24 @@ async def check_watched_accounts(
         tweets: List[Any] = []
         primary_timed_out = False
         transport_failed = False
+        transport_reason = ""
         try:
             tweets = await _fetch_with_timeout(twitter_client)
         except asyncio.TimeoutError:
             primary_timed_out = True
             transport_failed = True
-            print(
-                f"[X] @{handle} timed out after {_handle_timeout_sec():.0f}s"
+            transport_reason = f"primary pool timed out after {_handle_timeout_sec():.0f}s"
+            event(
+                "X-WATCHER",
+                "FETCH_ATTEMPT",
+                status="timeout",
+                account=f"@{handle}",
+                pool="primary",
+                waited=f"{_handle_timeout_sec():.0f}s",
             )
-        except TweetWatcherTransportError:
+        except TweetWatcherTransportError as error:
             transport_failed = True
+            transport_reason = str(error)
 
         # The dedicated watcher pool is intentionally small. If its sessions are
         # blocked, retry once through the larger BrainScan pool before declaring
@@ -840,23 +915,55 @@ async def check_watched_accounts(
             and fallback_twitter_client is not twitter_client
         ):
             reason = "timeout" if primary_timed_out else "empty response"
-            print(f"[X] @{handle} primary pool returned {reason}; trying backup X pool")
+            event(
+                "X-WATCHER",
+                "FETCH_ATTEMPT",
+                status="retrying",
+                account=f"@{handle}",
+                pool="backup",
+                reason=f"primary pool returned {reason}",
+            )
             try:
                 tweets = await _fetch_with_timeout(fallback_twitter_client)
             except asyncio.TimeoutError:
                 transport_failed = True
-                print(
-                    f"[X] @{handle} backup pool timed out after {_handle_timeout_sec():.0f}s"
+                transport_reason = f"backup pool timed out after {_handle_timeout_sec():.0f}s"
+                event(
+                    "X-WATCHER",
+                    "FETCH_ATTEMPT",
+                    status="timeout",
+                    account=f"@{handle}",
+                    pool="backup",
+                    waited=f"{_handle_timeout_sec():.0f}s",
                 )
-            except TweetWatcherTransportError:
+            except TweetWatcherTransportError as error:
                 transport_failed = True
+                transport_reason = str(error)
 
         if not tweets:
             if transport_failed:
-                print(f"[X] @{handle} check deferred | no usable X session; last_seen unchanged")
+                stats["deferred"] += 1
+                event(
+                    "X-WATCHER",
+                    "ACCOUNT_RESULT",
+                    status="deferred",
+                    account=f"@{handle}",
+                    reason="no X session completed the timeline request",
+                    detail=transport_reason or "transport unavailable",
+                    last_seen="unchanged",
+                    next_action="retry automatically on the next scheduled cycle",
+                )
                 continue
             _record_handle_failure(handle)
-            print(f"[X] @{handle} returned no posts | last_seen unchanged")
+            stats["no_new"] += 1
+            event(
+                "X-WATCHER",
+                "ACCOUNT_RESULT",
+                status="empty",
+                account=f"@{handle}",
+                reason="X returned no timeline posts",
+                last_seen="unchanged",
+            )
             continue
 
         _record_handle_success(handle)
@@ -890,9 +997,14 @@ async def check_watched_accounts(
                     break
 
             if new_tweets:
-                print(
-                    f"[TweetWatcher] First check for @{handle} found "
-                    f"{len(new_tweets)} recent/new post(s); posting."
+                event(
+                    "X-WATCHER",
+                    "ACCOUNT_RESULT",
+                    status="new_posts_found",
+                    account=f"@{handle}",
+                    fetched=len(tweets_sorted),
+                    new_posts=len(new_tweets),
+                    action="posting recent posts from the first-check safety window",
                 )
             else:
                 newest_tid = _tweet_id(tweets_sorted[-1]) if tweets_sorted else ""
@@ -900,7 +1012,17 @@ async def check_watched_accounts(
                     user_obj = getattr(tweets_sorted[-1], "user", None)
                     uid = getattr(user_obj, "id", "") if user_obj else twitter_id
                     database.upsert_tweet_watcher_state(handle, str(uid), newest_tid)
-                    print(f"[TweetWatcher] First check for @{handle} — baseline set to {newest_tid}")
+                    stats["no_new"] += 1
+                    event(
+                        "X-WATCHER",
+                        "ACCOUNT_RESULT",
+                        status="baseline_set",
+                        account=f"@{handle}",
+                        fetched=len(tweets_sorted),
+                        baseline_tweet=newest_tid,
+                        posted=0,
+                        explanation="existing history was recorded without reposting old tweets",
+                    )
                 continue
         else:
             for t in tweets_sorted:
@@ -917,6 +1039,16 @@ async def check_watched_accounts(
 
         _log(f"[TweetWatcher] Found {len(new_tweets)} new tweet(s) for @{handle}", verbose=True)
         if not new_tweets:
+            stats["no_new"] += 1
+            event(
+                "X-WATCHER",
+                "ACCOUNT_RESULT",
+                status="no_new_posts",
+                account=f"@{handle}",
+                fetched=len(tweets_sorted),
+                last_seen=last_seen or "none",
+                posted=0,
+            )
             continue
 
         # Get user object for embed author
@@ -953,14 +1085,41 @@ async def check_watched_accounts(
 
                         engagement.register_tweet_post(sent.id, tid, handle, tweet_url)
                     except Exception as e:
-                        print(f"[TweetWatcher] Could not register engage post: {e}")
+                        event(
+                            "X-WATCHER",
+                            "ENGAGEMENT_INDEX",
+                            status="failed",
+                            account=f"@{handle}",
+                            tweet_id=tid,
+                            explanation="alert was posted, but its engagement buttons may not resolve",
+                            detail=f"{type(e).__name__}: {e}",
+                        )
 
                 posted += 1
+                stats["posted"] += 1
                 newest_posted_tid = tid
-                print(f"[X] posted tweet={tid} | account=@{handle}")
+                event(
+                    "X-WATCHER",
+                    "POST_RESULT",
+                    status="posted",
+                    account=f"@{handle}",
+                    tweet_id=tid,
+                    channel_id=getattr(channel, "id", ch_id),
+                    last_seen="will advance to this tweet after the account batch completes",
+                )
                 await asyncio.sleep(1.5)  # gentle pace between posts
             except Exception as e:
-                print(f"[X] Discord post failed | tweet={tid} | account=@{handle}: {e}")
+                stats["post_failed"] += 1
+                event(
+                    "X-WATCHER",
+                    "POST_RESULT",
+                    status="failed",
+                    account=f"@{handle}",
+                    tweet_id=tid,
+                    reason="Discord rejected the alert; it will be retried next cycle",
+                    last_seen="unchanged",
+                    detail=f"{type(e).__name__}: {e}",
+                )
 
         # Update state only through the newest tweet that was actually posted.
         # If Discord send fails, keeping last_seen behind lets the next cycle retry.
@@ -970,10 +1129,29 @@ async def check_watched_accounts(
 
     elapsed = time.monotonic() - started_at
     if not posted and elapsed > max(60.0, interval * 60.0):
-        print(
-            f"[TweetWatcher] Check took {elapsed:.1f}s with no new tweets; "
-            f"interval is {interval}min. Consider raising TWEET_WATCHER_INTERVAL_MIN."
+        event(
+            "X-WATCHER",
+            "CYCLE_TIMING",
+            status="slow",
+            duration=f"{elapsed:.1f}s",
+            configured_interval=f"{interval}m",
+            posted=0,
+            action="increase TWEET_WATCHER_INTERVAL_MIN if this repeats",
         )
+    outcome = "completed" if not stats["deferred"] and not stats["post_failed"] else "completed_with_retries_pending"
+    event(
+        "X-WATCHER",
+        "CYCLE_END",
+        status=outcome,
+        duration=f"{elapsed:.1f}s",
+        accounts_total=len(watched),
+        checked=stats["checked"],
+        quarantined=stats["quarantined"],
+        deferred=stats["deferred"],
+        no_new=stats["no_new"],
+        posted=stats["posted"],
+        post_failed=stats["post_failed"],
+    )
     return posted
 
 
@@ -1039,7 +1217,14 @@ async def post_latest_for_handle(
         and fallback_twitter_client is not None
         and fallback_twitter_client is not twitter_client
     ):
-        print(f"[X] test @{h}: primary pool failed; trying backup X pool")
+        event(
+            "X-WATCHER",
+            "MANUAL_TEST",
+            status="retrying",
+            account=f"@{h}",
+            reason="primary X session pool returned no posts",
+            next_pool="backup",
+        )
         try:
             tweets = await _fetch_with_timeout(fallback_twitter_client)
         except asyncio.TimeoutError:
@@ -1090,12 +1275,29 @@ async def post_latest_for_handle(
 
             engagement.register_tweet_post(sent.id, tid, h, tweet_url)
         except Exception as e:
-            print(f"[TweetWatcher] Could not register engage post (test): {e}")
+            event(
+                "X-WATCHER",
+                "ENGAGEMENT_INDEX",
+                status="failed",
+                mode="manual_test",
+                account=f"@{h}",
+                tweet_id=tid,
+                explanation="test alert was posted, but its engagement buttons may not resolve",
+                detail=f"{type(e).__name__}: {e}",
+            )
     if update_state and tid:
         uid = getattr(user, "id", "") or getattr(user, "user_id", "") or ""
         database.upsert_tweet_watcher_state(h, str(uid), tid)
 
-    print(f"[X] test posted tweet={tid or '?'} | account=@{h}")
+    event(
+        "X-WATCHER",
+        "MANUAL_TEST",
+        status="posted",
+        account=f"@{h}",
+        tweet_id=tid or "unknown",
+        channel_id=getattr(channel, "id", ch_id),
+        update_state=update_state,
+    )
     return True, f"Posted latest fetched tweet/RT for @{h} to <#{getattr(channel, 'id', ch_id)}>."
 
 

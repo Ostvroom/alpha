@@ -15,6 +15,7 @@ from pathlib import Path
 
 from discord_bot import BlockBrainBot
 import config
+from runtime_log import event
 
 # ── Silence noisy third-party DEBUG output ──────────────────────────────────
 # twikit emits DEBUG: lines via print() in transaction.py — patch_twikit.py removes them.
@@ -73,10 +74,13 @@ def _print_startup_paths() -> None:
     ensure_dirs()
     db_bb = Path(DATA_DIR) / "block_brain.db"
     cookie_count = len(list(Path(DATA_DIR).glob("cookies*.json")))
-    print(
-        f"[STORAGE] data={DATA_DIR} | database={'ready' if db_bb.is_file() else 'new'} "
-        f"| X cookie files={cookie_count}",
-        flush=True,
+    event(
+        "BOOT",
+        "STORAGE",
+        status="ready",
+        data_dir=DATA_DIR,
+        database="existing" if db_bb.is_file() else "new",
+        x_cookie_files=cookie_count,
     )
     if getattr(config, "VELCOR3_VERBOSE_LOGS", False):
         print(f"[Velcor3] BASE_DIR={BASE_DIR} | CWD={os.getcwd()}", flush=True)
@@ -127,7 +131,7 @@ def _start_website_server() -> None:
             def log_message(self, *args):
                 pass  # silence per-request access logging
 
-        print(f"[HTTP] health check listening on :{port}", flush=True)
+        event("HTTP", "HEALTH_SERVER", status="listening", port=port)
         ThreadingHTTPServer(("0.0.0.0", port), _Health).serve_forever()
     except Exception as e:
         print(f"[Velcor3] Health server failed to start: {e}", flush=True)
@@ -255,9 +259,9 @@ def main():
             .decode("utf-8")
             .strip()
         )
-        print(f"[BOOT] Velcor3 commit={commit} | profile=community+x-watcher", flush=True)
+        event("BOOT", "START", status="initializing", commit=commit, profile="community+x-watcher")
     except Exception:
-        print("[BOOT] Could not read git commit.", flush=True)
+        event("BOOT", "START", status="initializing", commit="unknown", profile="community+x-watcher")
 
     # Windows consoles often default to cp1252, which crashes on emoji logs.
     # Force UTF-8 with replacement to keep the bot running.
@@ -324,7 +328,7 @@ def main():
 
         bot = BlockBrainBot()
         try:
-            print(f"[DISCORD] connecting | attempt={attempt}", flush=True)
+            event("DISCORD", "CONNECT", status="starting", attempt=attempt)
             bot.run(config.DISCORD_TOKEN, log_level=logging.WARNING)
             # Normal/clean shutdown: stop restarting.
             break
