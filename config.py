@@ -604,6 +604,22 @@ DISCOVERY_TIMELINE_TIMEOUT_SEC = max(5.0, min(60.0, _env_float("DISCOVERY_TIMELI
 DISCOVERY_TIMELINE_RETRIES = max(1, min(3, _env_int("DISCOVERY_TIMELINE_RETRIES", 2)))
 TWITTER_TIMELINE_CLIENT_TIMEOUT_SEC = max(5.0, min(60.0, _env_float("TWITTER_TIMELINE_CLIENT_TIMEOUT_SEC", 18.0)))
 TWITTER_TIMELINE_CLIENT_RETRIES = max(0, min(3, _env_int("TWITTER_TIMELINE_CLIENT_RETRIES", 1)))
+# Scweet keeps its own per-cookie SQLite scheduler. Its upstream default of 30
+# requests/day is too low for a 15-minute watcher (up to 96 checks/day), so use
+# limits sized for this service and rotate outer sessions when one scheduler is
+# cooling down, leased, or at quota.
+SCWEET_DAILY_REQUESTS_LIMIT = max(30, min(500, _env_int("SCWEET_DAILY_REQUESTS_LIMIT", 120)))
+SCWEET_DAILY_TWEETS_LIMIT = max(100, min(5000, _env_int("SCWEET_DAILY_TWEETS_LIMIT", 1200)))
+SCWEET_AUTH_COOLDOWN_SEC = max(300.0, min(86400.0, _env_float("SCWEET_AUTH_COOLDOWN_SEC", 3600.0)))
+SCWEET_TRANSIENT_COOLDOWN_SEC = max(30.0, min(3600.0, _env_float("SCWEET_TRANSIENT_COOLDOWN_SEC", 180.0)))
+SCWEET_UNAVAILABLE_OUTER_BACKOFF_SEC = max(
+    30.0,
+    min(21600.0, _env_float("SCWEET_UNAVAILABLE_OUTER_BACKOFF_SEC", 900.0)),
+)
+SCWEET_UNAVAILABLE_SESSION_RETRIES = max(
+    0,
+    min(30, _env_int("SCWEET_UNAVAILABLE_SESSION_RETRIES", 20)),
+)
 
 # BrainScan task-level budgets. Keep these lower than the underlying Twikit/Scweet
 # cooldown windows so one bad profile/proxy cannot stall the whole scan.

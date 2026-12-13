@@ -344,6 +344,21 @@ def _scweet_error_to_str(exc: Exception) -> str:
     return msg
 
 
+def _is_scweet_pool_unavailable(message: str) -> bool:
+    """True when Scweet rejected work before making an X timeline request."""
+    lower = str(message or "").lower()
+    return any(
+        marker in lower
+        for marker in (
+            "no account could serve",
+            "no eligible account",
+            "every account rests",
+            "holds a lease, or failed",
+            "no eligible account could be leased",
+        )
+    )
+
+
 def _is_twikit_transaction_error(message: str) -> bool:
     """Return True for Twikit's recoverable transaction-header state failures."""
     lower = str(message or "").lower()
@@ -544,6 +559,7 @@ class TwitterClient:
         session.setdefault("last_success_ts", 0.0)
         session.setdefault("last_failure_ts", 0.0)
         session.setdefault("last_failure_reason", "")
+        session.setdefault("last_attempt_ts", 0.0)
 
     def _record_session_success(self, session) -> None:
         if session is None:
@@ -640,19 +656,68 @@ class TwitterClient:
         eligible = self._eligible_session_indices()
         if not eligible:
             return None
-        now = time.time()
-
         def score(idx):
             s = self._sessions[idx]
             health = int(s.get("health_score", 0) or 0)
-            # Favor healthy sessions, but penalize very recent use so one good
-            # account does not carry the full scan until it fails.
-            last_success = float(s.get("last_success_ts", 0.0) or 0.0)
-            age_bonus = min(5.0, max(0.0, now - last_success) / 300.0)
-            recent_use_penalty = max(0.0, 10.0 - (max(0.0, now - last_success) / 6.0)) if last_success else 0.0
-            return (health + age_bonus - recent_use_penalty, -int(s.get("failure_count", 0) or 0), -idx)
+            # Least-recently-attempted is the primary key. The previous score
+            # returned to the same successful session after ~60 seconds, so a
+            # 15-minute watcher exhausted that session's Scweet daily quota
+            # while the rest of the pool stayed unused.
+            last_attempt = float(s.get("last_attempt_ts", 0.0) or 0.0)
+            return (
+                -last_attempt,
+                health,
+                -int(s.get("failure_count", 0) or 0),
+                -idx,
+            )
 
         return max(eligible, key=score)
+
+    @staticmethod
+    def _scweet_eligibility_diagnostics(scweet) -> dict:
+        """Compact, secret-free explanation of an unavailable Scweet pool."""
+        try:
+            repo = getattr(scweet, "_accounts_repo", None)
+            if repo is None or not hasattr(repo, "eligibility_diagnostics"):
+                return {}
+            raw = repo.eligibility_diagnostics(sample_limit=5) or {}
+            blocked = dict(raw.get("blocked_counts") or {})
+            samples = list(raw.get("blocked_samples") or [])
+            now_ts = time.time()
+            future = [
+                float(sample.get("available_til") or 0.0)
+                for sample in samples
+                if float(sample.get("available_til") or 0.0) > now_ts
+            ]
+            retry_in = max(0, int(min(future) - now_ts)) if future else 0
+            return {
+                "total": int(raw.get("total", 0) or 0),
+                "eligible": int(raw.get("eligible", 0) or 0),
+                "blocked": blocked,
+                "retry_in": retry_in,
+            }
+        except Exception:
+            return {}
+
+    def _defer_scweet_session(
+        self,
+        session,
+        reason: str,
+        *,
+        internal_retry_in: float = 0.0,
+    ) -> float:
+        """Temporarily remove one outer session from selection without burning it."""
+        self._record_session_failure(session, reason)
+        configured_wait = float(
+            getattr(config, "SCWEET_UNAVAILABLE_OUTER_BACKOFF_SEC", 900.0) or 900.0
+        )
+        wait = max(configured_wait, float(internal_retry_in or 0.0))
+        wait = min(21600.0, max(30.0, wait))
+        session["backoff_until_ts"] = max(
+            float(session.get("backoff_until_ts", 0.0) or 0.0),
+            time.time() + wait,
+        )
+        return wait
 
     def _load_accounts(self):
         """Load accounts from accounts.json and create client sessions."""
@@ -896,13 +961,73 @@ class TwitterClient:
 
         try:
             from Scweet import Scweet
+            from Scweet.config import ScweetConfig
+
+            scweet_config = ScweetConfig(
+                daily_requests_limit=int(getattr(config, "SCWEET_DAILY_REQUESTS_LIMIT", 120) or 120),
+                daily_tweets_limit=int(getattr(config, "SCWEET_DAILY_TWEETS_LIMIT", 1200) or 1200),
+                auth_cooldown_s=float(getattr(config, "SCWEET_AUTH_COOLDOWN_SEC", 3600.0) or 3600.0),
+                transient_cooldown_s=float(
+                    getattr(config, "SCWEET_TRANSIENT_COOLDOWN_SEC", 180.0) or 180.0
+                ),
+                cooldown_default_s=float(
+                    getattr(config, "SCWEET_TRANSIENT_COOLDOWN_SEC", 180.0) or 180.0
+                ),
+                proxy_check_on_lease=False,
+            )
 
             scweet = Scweet(
                 auth_token=auth_token,
                 proxy=proxy,
                 db_path=db_path,
                 manifest_scrape_on_init=False,
+                config=scweet_config,
             )
+            session["scweet_db_path"] = db_path
+
+            # Migrate cooldowns written by older Scweet defaults (401/403 used
+            # to park an account for 30 days). Clear only cooldowns far beyond
+            # this deployment's configured auth window; genuine failures will
+            # be reclassified immediately with the new bounded cooldown.
+            try:
+                repo = getattr(scweet, "_accounts_repo", None)
+                diagnostics = repo.eligibility_diagnostics(sample_limit=10) if repo else {}
+                now_ts = time.time()
+                stale_names = []
+                max_window = max(
+                    3600.0,
+                    float(getattr(config, "SCWEET_AUTH_COOLDOWN_SEC", 3600.0) or 3600.0) * 2.0,
+                )
+                for sample in list((diagnostics or {}).get("blocked_samples") or []):
+                    until = float(sample.get("available_til") or 0.0)
+                    reasons = set(sample.get("reasons") or [])
+                    username = str(sample.get("username") or "").strip()
+                    if username and "cooldown" in reasons and until - now_ts > max_window:
+                        stale_names.append(username)
+                if stale_names:
+                    result = scweet.db.reset_account_cooldowns(
+                        usernames=stale_names,
+                        include_unusable=False,
+                        clear_leases=True,
+                    )
+                    event(
+                        "X-SESSION",
+                        "SCWEET_STATE_MIGRATION",
+                        status="recovered",
+                        session=self._session_debug_label(self._sessions.index(session)),
+                        stale_cooldowns=len(stale_names),
+                        reset=int((result or {}).get("updated", 0) or 0),
+                        explanation="replaced obsolete 30-day cooldowns with bounded retry policy",
+                    )
+                scweet.db.clear_leases(expired_only=True)
+            except Exception as migration_error:
+                event(
+                    "X-SESSION",
+                    "SCWEET_STATE_MIGRATION",
+                    status="skipped",
+                    reason=f"{type(migration_error).__name__}: {migration_error}",
+                )
+
             session["scweet"] = scweet
             return scweet
         except Exception as e:
@@ -1603,6 +1728,8 @@ class TwitterClient:
 
             success, err = await self._login(session)
             if success:
+                self._ensure_session_health_fields(session)
+                session["last_attempt_ts"] = time.time()
                 return session
             self._mark_session_blocked(err or "Login failed")
             return None
@@ -2037,6 +2164,59 @@ class TwitterClient:
             return wrapped
         except Exception as e:
             err_msg = _scweet_error_to_str(e)
+            if _is_scweet_pool_unavailable(err_msg):
+                diagnostics = self._scweet_eligibility_diagnostics(scweet)
+                outer_backoff = self._defer_scweet_session(
+                    session,
+                    err_msg,
+                    internal_retry_in=float(diagnostics.get("retry_in", 0) or 0),
+                )
+                try:
+                    session_idx = self._sessions.index(session)
+                except ValueError:
+                    session_idx = self._current_session_idx
+                max_retries = min(
+                    max(0, len(self._sessions) - 1),
+                    int(getattr(config, "SCWEET_UNAVAILABLE_SESSION_RETRIES", 20) or 20),
+                )
+                will_retry = _retry_depth < max_retries
+                blocked = diagnostics.get("blocked") or {"unknown": 1}
+                blocked_text = ",".join(
+                    f"{name}:{count}" for name, count in sorted(blocked.items())
+                )
+                event(
+                    "X-SESSION",
+                    "ROTATE",
+                    status="retrying" if will_retry else "pool_exhausted",
+                    session=self._session_debug_label(session_idx),
+                    reason="Scweet account scheduler has no eligible account",
+                    eligible=diagnostics.get("eligible", 0),
+                    total=diagnostics.get("total", 0),
+                    blocked=blocked_text,
+                    internal_retry_in=(
+                        f"{diagnostics.get('retry_in')}s"
+                        if diagnostics.get("retry_in")
+                        else "unknown"
+                    ),
+                    outer_backoff=f"{outer_backoff:g}s",
+                    attempt=f"{_retry_depth + 1}/{max_retries + 1}",
+                    next_action=(
+                        "trying another X session now"
+                        if will_retry
+                        else "all eligible outer sessions were tried; watcher will retry next cycle"
+                    ),
+                )
+                if will_retry:
+                    return await self.get_user_timeline(
+                        user_id,
+                        count,
+                        handle=handle,
+                        _retry_depth=_retry_depth + 1,
+                    )
+                raise RuntimeError(
+                    "Timeline fetch failed after rotating X sessions: "
+                    f"Scweet unavailable ({blocked_text})"
+                ) from e
             if "'value'" in err_msg or "'entries'" in err_msg:
                 self._timeline_log("      ℹ️ Timeline: Scweet empty graph — falling back to twikit")
                 tw = await self._get_user_timeline_twikit(user_id, count, _retry_depth)
