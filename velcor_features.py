@@ -19,6 +19,7 @@ from pathlib import Path
 
 import config
 from app_paths import DATA_DIR, BASE_DIR, ensure_dirs
+from runtime_log import event
 
 # ── Ensure data directory exists ────────────────────────────────────────────
 ensure_dirs()
@@ -922,6 +923,19 @@ def distinct_ping_roles_guild_ids() -> list[int]:
         return []
 
 
+def distinct_claim_panel_guild_ids() -> list[int]:
+    """Guilds with previously posted panels, including panels with stale role config."""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT DISTINCT guild_id FROM claim_role_panels")
+        ids = [int(row[0]) for row in cursor.fetchall()]
+        conn.close()
+        return ids
+    except Exception:
+        return []
+
+
 def _select_option_emoji(
     guild: discord.Guild | None, emoji_str: str
 ) -> str | discord.PartialEmoji | None:
@@ -970,87 +984,142 @@ class ClaimRolesSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild or interaction.guild.id != self.guild_id:
-            await interaction.response.send_message(
-                "This menu is no longer valid. Ask staff to post a new claim panel.",
-                ephemeral=True,
-            )
-            return
-        member = interaction.user
-        if not isinstance(member, discord.Member):
-            await interaction.response.send_message("Could not resolve member.", ephemeral=True)
-            return
+        started = asyncio.get_running_loop().time()
+        # Discord requires an acknowledgement in about three seconds. Role API
+        # calls can exceed that window, so acknowledge before any validation or
+        # mutation and deliver the result through the follow-up webhook.
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except discord.InteractionResponded:
+            pass
 
-        selected = {int(v) for v in self.values if v.isdigit()}
+        async def reply(message: str) -> None:
+            await interaction.followup.send(message, ephemeral=True)
 
-        added: list[str] = []
-        removed: list[str] = []
-        failed: list[str] = []
+        try:
+            if not interaction.guild or interaction.guild.id != self.guild_id:
+                await reply("This menu is no longer valid. Ask staff to post a new claim panel.")
+                return
 
-        # Toggle semantics: only roles picked in THIS submission are touched —
-        # pick one you don't have and it's added, pick one you already have
-        # and it's removed. Anything not picked is left completely alone.
-        #
-        # The previous "final desired state" model (compare the full
-        # selection against every claimable role) required re-selecting every
-        # role you already own on every single submission, or the omitted
-        # ones were silently removed — that's what looked like "claim role
-        # then other roles get removed" and made the panel feel broken.
-        for rid in selected:
-            role = interaction.guild.get_role(rid)
-            if not role:
-                continue
-            try:
-                if role in member.roles:
-                    await member.remove_roles(role, reason="Claim roles dropdown (toggle off)")
-                    removed.append(role.mention)
-                else:
-                    await member.add_roles(role, reason="Claim roles dropdown (toggle on)")
-                    added.append(role.mention)
-            except discord.Forbidden:
-                failed.append(role.name)
-            except discord.HTTPException:
-                failed.append(role.name)
+            member = interaction.user
+            if not isinstance(member, discord.Member):
+                await reply("I could not resolve your server membership. Please try again.")
+                return
 
-        if failed:
-            err_lines: list[str] = []
+            selected = {int(v) for v in self.values if v.isdigit()}
+            if not selected:
+                await reply("No role was selected. Open the menu and choose at least one role.")
+                return
+
+            configured_role_ids = {
+                int(row["role_id"]) for row in load_ping_roles(self.guild_id)
+            }
+            invalid_selected = selected - configured_role_ids
+            selected &= configured_role_ids
+            if not selected:
+                event(
+                    "CLAIM-ROLES",
+                    "INTERACTION",
+                    status="outdated_panel",
+                    guild_id=interaction.guild.id,
+                    user_id=member.id,
+                    unknown_roles=len(invalid_selected),
+                )
+                await reply(
+                    "This panel is outdated and its roles are no longer configured. "
+                    "Please ask staff to run `!velcor3 post_claim_roles` to post a fresh panel."
+                )
+                return
+
+            bot_member = interaction.guild.me
+            if bot_member is None and interaction.client.user is not None:
+                bot_member = interaction.guild.get_member(interaction.client.user.id)
+            if bot_member is None:
+                await reply("I could not check my server permissions. Please try again shortly.")
+                return
+            if not bot_member.guild_permissions.manage_roles:
+                event(
+                    "CLAIM-ROLES",
+                    "INTERACTION",
+                    status="blocked",
+                    guild_id=interaction.guild.id,
+                    user_id=member.id,
+                    reason="bot is missing Manage Roles",
+                )
+                await reply(
+                    "I cannot assign roles because the bot is missing **Manage Roles** permission. "
+                    "Please ask an administrator to enable it."
+                )
+                return
+
+            added: list[str] = []
+            removed: list[str] = []
+            failed: list[str] = []
+            if invalid_selected:
+                failed.append(f"{len(invalid_selected)} role(s) no longer configured")
+
+            # Toggle only roles selected in this submission. Other member roles
+            # are never touched.
+            for rid in selected:
+                role = interaction.guild.get_role(rid)
+                if role is None:
+                    failed.append(f"deleted role `{rid}`")
+                    continue
+                if role.is_default() or role.managed or role >= bot_member.top_role:
+                    failed.append(f"{role.name} (move the bot role above it)")
+                    continue
+                try:
+                    if role in member.roles:
+                        await member.remove_roles(role, reason="Claim roles dropdown (toggle off)")
+                        removed.append(role.mention)
+                    else:
+                        await member.add_roles(role, reason="Claim roles dropdown (toggle on)")
+                        added.append(role.mention)
+                except discord.Forbidden:
+                    failed.append(f"{role.name} (permission or role hierarchy)")
+                except discord.HTTPException as error:
+                    failed.append(f"{role.name} (Discord API error {getattr(error, 'status', 'unknown')})")
+
+            lines: list[str] = []
             if added:
-                err_lines.append("✅ **Added:** " + ", ".join(added))
+                lines.append("✅ **Claimed:** " + ", ".join(added))
             if removed:
-                err_lines.append("➖ **Removed:** " + ", ".join(removed))
-            err_lines.append("⚠️ Could not update: " + ", ".join(failed))
-            await interaction.response.send_message("\n".join(err_lines), ephemeral=True)
-        else:
-            await interaction.response.defer(ephemeral=True)
-            # Reset dropdown so Discord doesn't persist claimed roles in header
+                lines.append("➖ **Removed:** " + ", ".join(removed))
+            if failed:
+                lines.append("⚠️ **Could not update:** " + ", ".join(failed))
+            if not lines:
+                lines.append("No roles were changed. Please reopen the menu and try again.")
+
+            await reply("\n".join(lines))
+            event(
+                "CLAIM-ROLES",
+                "INTERACTION",
+                status="completed" if not failed else "completed_with_errors",
+                guild_id=interaction.guild.id,
+                user_id=member.id,
+                selected=len(selected),
+                added=len(added),
+                removed=len(removed),
+                failed=len(failed),
+                duration=f"{asyncio.get_running_loop().time() - started:.2f}s",
+            )
+        except Exception as error:
+            event(
+                "CLAIM-ROLES",
+                "INTERACTION",
+                status="failed",
+                guild_id=getattr(interaction.guild, "id", "none"),
+                user_id=getattr(interaction.user, "id", "unknown"),
+                error_type=type(error).__name__,
+                detail=error,
+            )
             try:
-                await interaction.message.edit(view=None)
-                roles = load_ping_roles(self.guild_id)
-                view = ClaimRolesView(self.guild_id, roles, interaction.guild)
-                await interaction.message.edit(view=view)
+                await reply(
+                    "I could not update your roles because of an unexpected error. "
+                    "Staff can check the **CLAIM-ROLES** event in the bot logs."
+                )
             except Exception:
                 pass
-            if added or removed:
-                msg_lines = []
-                if added:
-                    msg_lines.append("✅ **Claimed:** " + ", ".join(added))
-                if removed:
-                    msg_lines.append("➖ **Removed:** " + ", ".join(removed))
-                try:
-                    await interaction.followup.send("\n".join(msg_lines), ephemeral=True)
-                except Exception:
-                    pass
-            else:
-                # Nothing changed (e.g. re-selecting the exact same roles) —
-                # previously the user got silence here, which reads as the
-                # panel "not responding".
-                try:
-                    await interaction.followup.send(
-                        "No changes — your roles already match your selection.",
-                        ephemeral=True,
-                    )
-                except Exception:
-                    pass
 
 
 class ClaimRolesView(discord.ui.View):
@@ -1061,18 +1130,65 @@ class ClaimRolesView(discord.ui.View):
         if roles:
             self.add_item(ClaimRolesSelect(guild_id, roles, guild))
 
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item,
+    ) -> None:
+        event(
+            "CLAIM-ROLES",
+            "VIEW_ERROR",
+            status="failed",
+            guild_id=getattr(interaction.guild, "id", "none"),
+            user_id=getattr(interaction.user, "id", "unknown"),
+            item=getattr(item, "custom_id", type(item).__name__),
+            error_type=type(error).__name__,
+            detail=error,
+        )
+        message = (
+            "The claim-role menu hit an unexpected error. "
+            "Please try again; if it continues, ask staff to repost the panel."
+        )
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except Exception:
+            pass
+
 
 def register_claim_role_views(bot: commands.Bot) -> int:
-    """Re-register dropdown views after restart (one per guild with ping_roles)."""
-    count = 0
-    for gid in distinct_ping_roles_guild_ids():
-        roles = load_ping_roles(gid)
-        if not roles:
+    """Register one persistent dropdown dispatcher per known/connected guild."""
+    registered = getattr(bot, "_claim_role_view_guild_ids", None)
+    if registered is None:
+        registered = set()
+        setattr(bot, "_claim_role_view_guild_ids", registered)
+
+    guild_ids = set(distinct_ping_roles_guild_ids())
+    guild_ids.update(distinct_claim_panel_guild_ids())
+    guild_ids.update(int(guild.id) for guild in getattr(bot, "guilds", []) or [])
+
+    for gid in guild_ids:
+        if gid in registered:
             continue
+        roles = load_ping_roles(gid)
+        # A placeholder option is sufficient for persistent dispatch. Discord
+        # sends the options and values from the original message; the callback
+        # reloads the current allowlist before changing any role.
+        view_roles = roles or [
+            {
+                "role_id": 0,
+                "label": "Panel unavailable",
+                "emoji": "",
+                "description": "Ask staff to post a fresh claim-role panel",
+            }
+        ]
         guild = bot.get_guild(gid)
-        bot.add_view(ClaimRolesView(gid, roles, guild))
-        count += 1
-    return count
+        bot.add_view(ClaimRolesView(gid, view_roles, guild))
+        registered.add(gid)
+    return len(registered)
 
 
 def build_claim_roles_embed(
@@ -1171,7 +1287,11 @@ async def send_claim_roles_panel(
     register_claim_panel(message.id, int(gid), channel.id)
 
     if bot is not None:
-        bot.add_view(ClaimRolesView(int(gid), roles, guild))
+        registered = getattr(bot, "_claim_role_view_guild_ids", set())
+        if int(gid) not in registered:
+            bot.add_view(ClaimRolesView(int(gid), roles, guild))
+            registered.add(int(gid))
+            setattr(bot, "_claim_role_view_guild_ids", registered)
 
 
 # ════════════════════════════════════════════════════════════════════════════
