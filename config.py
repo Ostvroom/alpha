@@ -411,7 +411,10 @@ WALLET_TRACKER_SHOW_WALLET_CLASS = _env_flag("WALLET_TRACKER_SHOW_WALLET_CLASS",
 # Tweet Watcher — monitor specific X accounts and auto-post new tweets to Discord
 TWEET_WATCHER_CHANNEL_ID = int(os.getenv("TWEET_WATCHER_CHANNEL_ID", "0") or 0)
 TWEET_WATCHER_ROLE_ID = int(os.getenv("TWEET_WATCHER_ROLE_ID", "0") or 0)
-TWEET_WATCHER_INTERVAL_MIN = max(1, int(os.getenv("TWEET_WATCHER_INTERVAL_MIN", "3")))
+# This deployment's watcher cadence is intentionally fixed at five minutes.
+# Render still has a legacy TWEET_WATCHER_INTERVAL_MIN=15 value; leaving this
+# env-driven would silently keep production at 15 minutes after code deploys.
+TWEET_WATCHER_INTERVAL_MIN = 5
 TWEET_WATCHER_ENABLED = _env_flag("TWEET_WATCHER_ENABLED", "1")
 TWEET_WATCHER_VERBOSE = _env_flag("TWEET_WATCHER_VERBOSE", "0")
 try:

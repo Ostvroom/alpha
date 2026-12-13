@@ -447,7 +447,10 @@ def _role_id() -> int:
 
 
 def _interval_min() -> int:
-    return max(1, int(os.getenv("TWEET_WATCHER_INTERVAL_MIN", "3") or "3"))
+    # Use the same resolved cadence as discord.ext.tasks. Reading the legacy
+    # Render env directly here made logs report a different interval from the
+    # actual scheduler.
+    return max(1, int(getattr(config, "TWEET_WATCHER_INTERVAL_MIN", 5) or 5))
 
 
 def _max_tweets() -> int:
