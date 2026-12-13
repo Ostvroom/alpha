@@ -780,6 +780,57 @@ def _build_tweet_embed(tweet: Any, user: Any) -> Tuple[Embed, str]:
     return embeds[0], tweet_url
 
 
+async def _send_tweet_alert(
+    bot,
+    channel,
+    tweet: Any,
+    user: Any,
+    *,
+    role_id: int = 0,
+    test_label: str = "",
+) -> Tuple[Any, str, str]:
+    """Send a native X preview when possible, with custom embeds as fallback.
+
+    Discord's native X unfurl arranges multi-image tweets in the same row/grid
+    as the original post. Explicit Discord embeds support only one main image,
+    which forced the old implementation to stack one embed per image.
+    """
+    tweet_url = _tweet_url(tweet, user)
+    view = _build_engage_view(tweet_url)
+    content_lines: List[str] = []
+    if role_id:
+        content_lines.append(f"<@&{int(role_id)}>")
+    if test_label:
+        content_lines.append(test_label)
+
+    if tweet_url:
+        # Do not wrap the URL in angle brackets: Discord uses those to suppress
+        # link previews. No explicit embed is sent, allowing the native X card.
+        content_lines.append(tweet_url)
+        content = "\n".join(content_lines)
+        if hasattr(bot, "safe_send"):
+            sent = await bot.safe_send(channel, content=content, view=view)
+        else:
+            sent = await channel.send(content=content, view=view)
+        return sent, tweet_url, "native_x_preview"
+
+    embeds, fallback_url = _build_tweet_embeds(tweet, user)
+    tweet_url = fallback_url or ""
+    view = _build_engage_view(tweet_url)
+    content = "\n".join(content_lines) or None
+    if test_label and embeds:
+        embeds[0].title = f"TweetWatcher Test - {embeds[0].title.replace('X Alert - ', '')}"
+    if hasattr(bot, "safe_send"):
+        sent = await bot.safe_send(channel, content=content, embeds=embeds, view=view)
+        for continuation in _text_continuations(tweet):
+            await bot.safe_send(channel, content=continuation)
+    else:
+        sent = await channel.send(content=content, embeds=embeds, view=view)
+        for continuation in _text_continuations(tweet):
+            await channel.send(content=continuation)
+    return sent, tweet_url, "custom_embed_fallback"
+
+
 async def check_watched_accounts(
     bot,
     twitter_client,
@@ -1064,21 +1115,14 @@ async def check_watched_accounts(
         for tweet in new_tweets:
             tid = _tweet_id(tweet)
             try:
-                embeds, tweet_url = _build_tweet_embeds(tweet, user)
-                view = _build_engage_view(tweet_url)
-                content = None
                 r_id = _role_id()
-                if r_id:
-                    content = f"<@&{r_id}>"
-
-                if hasattr(bot, "safe_send"):
-                    sent = await bot.safe_send(channel, content=content, embeds=embeds, view=view)
-                    for continuation in _text_continuations(tweet):
-                        await bot.safe_send(channel, content=continuation)
-                else:
-                    sent = await channel.send(content=content, embeds=embeds, view=view)
-                    for continuation in _text_continuations(tweet):
-                        await channel.send(content=continuation)
+                sent, tweet_url, delivery = await _send_tweet_alert(
+                    bot,
+                    channel,
+                    tweet,
+                    user,
+                    role_id=r_id,
+                )
 
                 # Map the posted message to its tweet so the claim button can
                 # resolve which tweet it belongs to (keeps custom_id static).
@@ -1108,6 +1152,7 @@ async def check_watched_accounts(
                     account=f"@{handle}",
                     tweet_id=tid,
                     channel_id=getattr(channel, "id", ch_id),
+                    delivery=delivery,
                     last_seen="will advance to this tweet after the account batch completes",
                 )
                 await asyncio.sleep(1.5)  # gentle pace between posts
@@ -1249,20 +1294,14 @@ async def post_latest_for_handle(
     if not user:
         user = latest
 
-    embeds, tweet_url = _build_tweet_embeds(latest, user)
-    embeds[0].title = f"TweetWatcher Test - {embeds[0].title.replace('X Alert - ', '')}"
-    view = _build_engage_view(tweet_url)
-    content = f"TweetWatcher: latest fetched post/RT for `@{h}`"
-
     try:
-        if hasattr(bot, "safe_send"):
-            sent = await bot.safe_send(channel, content=content, embeds=embeds, view=view)
-            for continuation in _text_continuations(latest):
-                await bot.safe_send(channel, content=continuation)
-        else:
-            sent = await channel.send(content=content, embeds=embeds, view=view)
-            for continuation in _text_continuations(latest):
-                await channel.send(content=continuation)
+        sent, tweet_url, delivery = await _send_tweet_alert(
+            bot,
+            channel,
+            latest,
+            user,
+            test_label=f"TweetWatcher test for `@{h}`",
+        )
     except discord.Forbidden:
         return False, _channel_permission_error(
             channel,
@@ -1299,6 +1338,7 @@ async def post_latest_for_handle(
         account=f"@{h}",
         tweet_id=tid or "unknown",
         channel_id=getattr(channel, "id", ch_id),
+        delivery=delivery,
         update_state=update_state,
     )
     return True, f"Posted latest fetched tweet/RT for @{h} to <#{getattr(channel, 'id', ch_id)}>."
