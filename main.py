@@ -301,6 +301,14 @@ def main():
     web_thread = threading.Thread(target=_start_website_server, daemon=True, name="website-server")
     web_thread.start()
 
+    # Keep Render's health endpoint online while the bot's staking ledgers are
+    # reset for launch. Discord remains disconnected, so no new local scores
+    # can be written or pushed to the staking site during the maintenance window.
+    if (os.getenv("STAKING_LAUNCH_MAINTENANCE") or "").strip() == "1":
+        event("BOOT", "LAUNCH_MAINTENANCE", status="active")
+        while True:
+            time.sleep(60)
+
     # Login can be temporarily blocked by Discord global limits (HTTP 429).
     # Avoid crash-looping the process: back off and retry with jitter.
     login_backoff = max(30.0, float(os.getenv("DISCORD_LOGIN_BACKOFF_SEC", "120") or 120))
