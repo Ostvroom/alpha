@@ -77,6 +77,26 @@ def is_owner_or_admin(ctx):
     raise commands.CheckFailure("You do not have permission to use this command! (Requires Administrator)")
 
 
+def build_official_links_update(
+    source: discord.Embed,
+    staking_url: str,
+) -> tuple[discord.Embed, bool]:
+    """Clone an Official Links embed and upsert its Staking description line."""
+    embed = discord.Embed.from_dict(source.to_dict())
+    description = str(embed.description or "").rstrip()
+    staking_line = f"**Staking:** {staking_url}"
+    # Horizontal whitespace only: ``\s`` would also consume the blank line
+    # before Staking and make an already-current embed appear changed forever.
+    pattern = re.compile(r"(?im)^[ \t]*\*\*Staking:\*\*[ \t]*\S+[ \t]*$")
+    if pattern.search(description):
+        updated = pattern.sub(staking_line, description)
+    else:
+        updated = f"{description}\n\n{staking_line}" if description else staking_line
+    changed = updated != description
+    embed.description = updated
+    return embed, changed
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # Database helpers
 # ════════════════════════════════════════════════════════════════════════════
@@ -1305,8 +1325,91 @@ class VelcorFeatures(commands.Cog):
         self.bot = bot
         self.guild_settings: dict = {}
         self.scan_in_progress: dict = {}
+        self._official_links_synced = False
         init_database()
         self.guild_settings = load_all_settings()
+
+    async def _sync_official_links_message(self) -> None:
+        """Add/update the staking URL on the existing Official Links message."""
+        if self._official_links_synced:
+            return
+        channel_id = int(getattr(config, "OFFICIAL_LINKS_CHANNEL_ID", 0) or 0)
+        message_id = int(getattr(config, "OFFICIAL_LINKS_MESSAGE_ID", 0) or 0)
+        staking_url = str(getattr(config, "OFFICIAL_STAKING_URL", "") or "").strip()
+        if not channel_id or not message_id or not staking_url:
+            event(
+                "COMMUNITY",
+                "OFFICIAL_LINKS",
+                status="disabled",
+                reason="channel, message, or staking URL is not configured",
+            )
+            self._official_links_synced = True
+            return
+
+        try:
+            channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+            if not hasattr(channel, "fetch_message"):
+                raise TypeError("configured destination is not a message channel")
+            message = await channel.fetch_message(message_id)
+            if not message.embeds:
+                raise ValueError("target message contains no embed")
+            if self.bot.user and message.author.id != self.bot.user.id:
+                event(
+                    "COMMUNITY",
+                    "OFFICIAL_LINKS",
+                    status="failed",
+                    channel_id=channel_id,
+                    message_id=message_id,
+                    reason="configured message was authored by a different Discord account",
+                )
+                self._official_links_synced = True
+                return
+
+            source = next(
+                (embed for embed in message.embeds if (embed.title or "").strip().lower() == "official links"),
+                message.embeds[0],
+            )
+            embed, changed = build_official_links_update(source, staking_url)
+            if changed:
+                await message.edit(embed=embed)
+            self._official_links_synced = True
+            event(
+                "COMMUNITY",
+                "OFFICIAL_LINKS",
+                status="updated" if changed else "already_current",
+                channel_id=channel_id,
+                message_id=message_id,
+                staking_url=staking_url,
+                preserved="message, reactions, thumbnail, and banner",
+            )
+        except discord.NotFound:
+            event(
+                "COMMUNITY",
+                "OFFICIAL_LINKS",
+                status="failed",
+                channel_id=channel_id,
+                message_id=message_id,
+                reason="channel or message was not found",
+            )
+        except discord.Forbidden as error:
+            event(
+                "COMMUNITY",
+                "OFFICIAL_LINKS",
+                status="failed",
+                channel_id=channel_id,
+                message_id=message_id,
+                reason="bot cannot access or edit this message",
+                detail=error,
+            )
+        except Exception as error:
+            event(
+                "COMMUNITY",
+                "OFFICIAL_LINKS",
+                status="failed",
+                channel_id=channel_id,
+                message_id=message_id,
+                detail=f"{type(error).__name__}: {error}",
+            )
 
     # ── Listeners ──────────────────────────────────────────────────────────
 
@@ -1314,6 +1417,7 @@ class VelcorFeatures(commands.Cog):
     async def on_ready(self):
         n = register_claim_role_views(self.bot)
         print(f"[COMMUNITY] claim-role panels={n}")
+        await self._sync_official_links_message()
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:

@@ -25,6 +25,20 @@ def _env_or_default(key: str, default: str) -> str:
     return s if s else default
 
 
+# Existing Official Links embed maintained in place by the community bot.
+# Editing the original message preserves its reactions, timestamp, and history.
+OFFICIAL_LINKS_CHANNEL_ID = int(
+    os.getenv("OFFICIAL_LINKS_CHANNEL_ID", "1054114933526233128") or 0
+)
+OFFICIAL_LINKS_MESSAGE_ID = int(
+    os.getenv("OFFICIAL_LINKS_MESSAGE_ID", "1506316998592827505") or 0
+)
+OFFICIAL_STAKING_URL = _env_or_default(
+    "OFFICIAL_STAKING_URL",
+    "https://staking.velcor3.com/",
+)
+
+
 # Custom server emoji for auto-react (success channel). Name is only used for PartialEmoji; ID is what Discord uses.
 VELCOR_AUTO_REACT_EMOJI_ID = int(os.getenv("VELCOR_AUTO_REACT_EMOJI_ID", "1497265215451172914") or 0)
 VELCOR_AUTO_REACT_EMOJI_NAME = _env_or_default("VELCOR_AUTO_REACT_EMOJI_NAME", "velcor3")
