@@ -1353,25 +1353,34 @@ class VelcorFeatures(commands.Cog):
             message = await channel.fetch_message(message_id)
             if not message.embeds:
                 raise ValueError("target message contains no embed")
-            if self.bot.user and message.author.id != self.bot.user.id:
-                event(
-                    "COMMUNITY",
-                    "OFFICIAL_LINKS",
-                    status="failed",
-                    channel_id=channel_id,
-                    message_id=message_id,
-                    reason="configured message was authored by a different Discord account",
-                )
-                self._official_links_synced = True
-                return
 
             source = next(
                 (embed for embed in message.embeds if (embed.title or "").strip().lower() == "official links"),
                 message.embeds[0],
             )
             embed, changed = build_official_links_update(source, staking_url)
+            editor = "bot_message"
             if changed:
-                await message.edit(embed=embed)
+                if self.bot.user and message.author.id == self.bot.user.id:
+                    await message.edit(embed=embed)
+                elif getattr(message, "webhook_id", None):
+                    # The historic Official Links post was sent by an incoming
+                    # webhook, not this bot user. Bots cannot edit each other's
+                    # messages, but Manage Webhooks exposes the owning incoming
+                    # webhook and lets us update the original message in place.
+                    webhooks = await channel.webhooks()
+                    webhook = next(
+                        (item for item in webhooks if item.id == message.webhook_id and item.token),
+                        None,
+                    )
+                    if webhook is None:
+                        raise PermissionError(
+                            "owning webhook is unavailable; Manage Webhooks permission is required"
+                        )
+                    await webhook.edit_message(message_id, embed=embed)
+                    editor = "incoming_webhook"
+                else:
+                    raise PermissionError("message belongs to a different bot and is not a webhook")
             self._official_links_synced = True
             event(
                 "COMMUNITY",
@@ -1380,6 +1389,7 @@ class VelcorFeatures(commands.Cog):
                 channel_id=channel_id,
                 message_id=message_id,
                 staking_url=staking_url,
+                editor=editor,
                 preserved="message, reactions, thumbnail, and banner",
             )
         except discord.NotFound:
