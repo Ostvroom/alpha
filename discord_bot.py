@@ -8,7 +8,7 @@ import re
 import textwrap
 import time
 from typing import List, Dict, Optional, Set, Tuple, Any
-from twitter_client import TwitterClient, AIAnalyzer, log_all_proxy_health
+from trackers import twittrapi
 from datetime import datetime, timedelta, timezone, time as dtime
 import asyncio
 import random
@@ -431,36 +431,11 @@ class BlockBrainBot(commands.Bot):
             chunk_guilds_at_startup=_chunk,
             max_messages=_max_msgs,
         )
-        if not getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False):
-            # No probe pool and no reserved Brain pool: TweetWatcher gets one
-            # client using the available sessions, cutting connections/RAM.
-            self.twitter_watcher = TwitterClient(label="watcher")
-            self.twitter = self.twitter_watcher
-        else:
-            _wc = int(getattr(config, "TWEET_WATCHER_SESSION_COUNT", 2))
-            _split = int(getattr(config, "TWEET_WATCHER_PROXY_SPLIT", 8))
-            # Probe total available sessions once to decide if we can safely split.
-            _probe = TwitterClient(label="probe")
-            _total = len(getattr(_probe, "_sessions", []) or [])
-            del _probe
-            import gc as _gc
-            _gc.collect()
-            if getattr(config, "TWEET_WATCHER_SEPARATE_POOL", True) and _total > _wc:
-                self.twitter = TwitterClient(
-                    session_slice=(0, _total - _wc), proxy_slice=(0, _split), label="brain"
-                )
-                self.twitter_watcher = TwitterClient(
-                    session_slice=(_total - _wc, None), proxy_slice=(_split, 9999), label="watcher"
-                )
-                if not getattr(self.twitter_watcher, "_sessions", None):
-                    print("⚠️ [Pool] Watcher loaded 0 sessions — falling back to shared Brain pool.")
-                    self.twitter_watcher = self.twitter
-            else:
-                if getattr(config, "TWEET_WATCHER_SEPARATE_POOL", True):
-                    print(f"⚠️ [Pool] Only {_total} session(s) — too few to split; using one shared pool.")
-                self.twitter = TwitterClient(label="brain")
-                self.twitter_watcher = self.twitter
-        self.ai = AIAnalyzer() if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False) else None
+        self.twitter = self.ai = None
+        if config.ENABLE_BRAIN_SCAN_FEATURE:
+            from twitter_client import TwitterClient, AIAnalyzer
+            self.twitter = TwitterClient(label="brain")
+            self.ai = AIAnalyzer()
         self.current_scan_discoveries = 0
         self.total_processed_today = 0
         # Daily mints dedup: track URLs already posted today (reset each auto-feed run)
@@ -585,10 +560,6 @@ class BlockBrainBot(commands.Bot):
             print(f"{self._get_log_prefix()} [XSearch] Skipped: Twitter pool busy with {active}.")
             return False
 
-        # BrainScan and TweetWatcher are allowed to overlap. TweetWatcher needs to
-        # stay real-time, and BrainScan spends long periods sleeping between calls.
-        # XSearch is intentionally low-priority: it refuses to start while other
-        # jobs are active, but it does not block a later TweetWatcher/BrainScan tick.
         self._twitter_active_jobs.add(job_name)
         if not self._twitter_job_lock.locked():
             await self._twitter_job_lock.acquire()
@@ -605,25 +576,6 @@ class BlockBrainBot(commands.Bot):
         self._twitter_job_name = None
         if self._twitter_job_lock.locked():
             self._twitter_job_lock.release()
-
-    async def _yield_to_tweet_watcher(self, context: str = "") -> None:
-        """Let TweetWatcher get a short priority window over BrainScan X calls."""
-        if not getattr(config, "BRAIN_SCAN_YIELD_TO_TWEET_WATCHER", True):
-            return
-        if "TweetWatcher" not in set(getattr(self, "_twitter_active_jobs", set()) or set()):
-            return
-
-        max_wait = float(getattr(config, "BRAIN_SCAN_TWEET_WATCHER_YIELD_SEC", 75.0) or 75.0)
-        max_wait = max(5.0, min(180.0, max_wait))
-        suffix = f" ({context})" if context else ""
-        print(f"{self._get_log_prefix()} [BrainScan] Yielding to TweetWatcher{suffix} for up to {max_wait:.0f}s.")
-        started = time.monotonic()
-        while "TweetWatcher" in set(getattr(self, "_twitter_active_jobs", set()) or set()):
-            remaining = max_wait - (time.monotonic() - started)
-            if remaining <= 0:
-                print(f"{self._get_log_prefix()} [BrainScan] TweetWatcher yield window expired; resuming scan.")
-                return
-            await asyncio.sleep(min(2.0, remaining))
 
     async def _process_brain_discovery(self, account, hva_handle, interaction_type, channels,
                                        hva_started_at: float, hva_budget_sec: float) -> bool:
@@ -770,11 +722,6 @@ class BlockBrainBot(commands.Bot):
         self._slash_tree_synced = synced_any
 
     async def setup_hook(self):
-        # Fire-and-forget proxy pool health probe (read-only; logs "X/N alive").
-        try:
-            asyncio.create_task(log_all_proxy_health())
-        except Exception:
-            pass
         database.init_db()
         try:
             import alert_snapshots
@@ -862,42 +809,17 @@ class BlockBrainBot(commands.Bot):
         register_claim_role_views(self)
         # Do not make command registration wait for unrelated on_ready work.
         await self._sync_application_commands()
-        if getattr(config, "TWEET_WATCHER_ENABLED", False) and config.TWEET_WATCHER_CHANNEL_ID:
-            self.tweet_watcher_task.start()
-            _watch_count = len(database.list_tweet_watcher_handles())
-            _watch_sessions = len(getattr(self.twitter_watcher, "_sessions", []) or [])
-            event(
-                "X-WATCHER",
-                "SCHEDULE",
-                status="ready",
-                accounts=_watch_count,
-                every=f"{config.TWEET_WATCHER_INTERVAL_MIN}m",
-                channel_id=config.TWEET_WATCHER_CHANNEL_ID,
-                sessions=_watch_sessions,
-                proxies=len(getattr(self.twitter_watcher, "_all_proxies", []) or []),
-                first_check=f"after Discord is ready + {getattr(config, 'TWEET_WATCHER_STARTUP_DELAY_SEC', 5)}s",
-            )
+        reason = twittrapi.disabled_reason()
+        if reason:
+            event("X-WATCHER", "TWITTRAPI", status="disabled", reason=reason)
         else:
-            _watch_reason = "disabled" if not getattr(config, "TWEET_WATCHER_ENABLED", False) else "channel not configured"
-            event("X-WATCHER", "SCHEDULE", status="disabled", reason=_watch_reason)
-        if config.IPROYAL_API_TOKEN and config.IPROYAL_ALERT_USER_IDS:
-            self.iproyal_balance_task.start()
-            event(
-                "PROXY",
-                "BALANCE_MONITOR",
-                status="ready",
-                provider="IPRoyal",
-                every=f"{config.IPROYAL_BALANCE_CHECK_HOURS:g}h",
-                notification="Discord DM",
-            )
-        elif config.IPROYAL_API_TOKEN:
-            event(
-                "PROXY",
-                "BALANCE_MONITOR",
-                status="disabled",
-                provider="IPRoyal",
-                reason="no Discord DM recipient is configured",
-            )
+            self.tweet_watcher_task.start()
+            if config.TWITTRAPI_API_KEY:
+                self.tweet_recovery_task.start()
+            event("X-WATCHER", "TWITTRAPI", status="configured",
+                  handle=config.TWITTRAPI_HANDLE, channel=config.TWEET_WATCHER_CHANNEL_ID,
+                  webhook=bool(config.TWITTRAPI_WEBHOOK_SECRET),
+                  recovery=bool(config.TWITTRAPI_API_KEY))
         if getattr(config, "ENABLE_BRAIN_SCAN_FEATURE", False):
             self.monitor_twitter.start()
             if getattr(config, "BRAIN_SCAN_STARTUP_CATCHUP", True):
@@ -1810,7 +1732,6 @@ class BlockBrainBot(commands.Bot):
                     print(f"{self._get_log_prefix()} 🔎 [SCANNING] Checking to see what @{hva_handle} is up to...")
                     
                     try:
-                        await self._yield_to_tweet_watcher(f"before @{hva_handle} ID lookup")
                         try:
                             hva_id = await asyncio.wait_for(
                                 self.twitter.get_user_id(hva_handle),
@@ -1825,7 +1746,6 @@ class BlockBrainBot(commands.Bot):
                             database.update_hva_scan_timestamp(hva_handle)
                             continue
 
-                        await self._yield_to_tweet_watcher(f"before @{hva_handle} following")
                         try:
                             following, _ = await asyncio.wait_for(
                                 self.twitter.get_new_following_with_delta(hva_id, hva_handle),
@@ -1880,7 +1800,6 @@ class BlockBrainBot(commands.Bot):
                             scan_timeline_skip_count += 1
                             continue
 
-                        await self._yield_to_tweet_watcher(f"before @{hva_handle} timeline")
                         timeline = []
                         timeline_count = (
                             int(getattr(config, "BRAIN_SCAN_DEGRADED_TIMELINE_COUNT", 8) or 8)
@@ -1909,7 +1828,6 @@ class BlockBrainBot(commands.Bot):
                         mention_timeout_s = float(getattr(config, "MENTION_RESOLVE_TIMEOUT_SEC", 12.0) or 12.0)
                         mention_retry_limit = max(0, int(getattr(config, "MENTION_RESOLVE_RETRIES", 0) or 0))
                         mention_resolved_count = 0
-                        mentions_skipped_for_watcher = False
                         for tweet in timeline:
                             await asyncio.sleep(0) # Yield for heartbeats
                             retweeted_user = None
@@ -1948,14 +1866,6 @@ class BlockBrainBot(commands.Bot):
                                 ):
                                     print(f"      ℹ️ X degraded mode active; skipping mention resolves for @{hva_handle}.")
                                     break
-                                if (
-                                    getattr(config, "BRAIN_SCAN_SKIP_MENTIONS_WHEN_TWEET_WATCHER_ACTIVE", True)
-                                    and "TweetWatcher" in set(getattr(self, "_twitter_active_jobs", set()) or set())
-                                ):
-                                    if not mentions_skipped_for_watcher:
-                                        print(f"      ℹ️ TweetWatcher active; skipping mention resolves for @{hva_handle}.")
-                                        mentions_skipped_for_watcher = True
-                                    continue
                                 for m in re.findall(r"@([A-Za-z0-9_]{1,15})", text):
                                     if mention_resolved_count >= max_mentions_per_scan:
                                         break
@@ -1977,7 +1887,6 @@ class BlockBrainBot(commands.Bot):
                                     user_obj = None
                                     timed_out = False
                                     for attempt in range(mention_retry_limit + 1):
-                                        await self._yield_to_tweet_watcher(f"before mention @{h}")
                                         try:
                                             user_obj = await asyncio.wait_for(
                                                 self.twitter.get_user_by_handle(h),
@@ -2913,63 +2822,14 @@ class BlockBrainBot(commands.Bot):
     # TWEET WATCHER  (monitor specific X accounts → auto-post to Discord)
     # ─────────────────────────────────────────────────────────────────────────
 
-    @tasks.loop(minutes=config.TWEET_WATCHER_INTERVAL_MIN)
+    @tasks.loop(seconds=2)
     async def tweet_watcher_task(self):
-        """Poll watched X accounts and post new tweets to Discord."""
-        if not getattr(config, "TWEET_WATCHER_ENABLED", False) or not config.TWEET_WATCHER_CHANNEL_ID:
-            return
-        # Separate pool: watcher runs on its own client, no need to gate against the Brain.
-        _shared_pool = self.twitter_watcher is self.twitter
-        if _shared_pool and not await self._try_begin_twitter_job("TweetWatcher"):
-            return
-        try:
-            from trackers.tweet_watcher import check_watched_accounts
-            fallback = None
-            if getattr(config, "TWEET_WATCHER_FALLBACK_TO_BRAIN_POOL", True):
-                fallback = self.twitter
-            posted = await check_watched_accounts(
-                self,
-                self.twitter_watcher,
-                fallback_twitter_client=fallback,
-            )
-        except Exception as e:
-            event(
-                "X-WATCHER",
-                "CYCLE_END",
-                status="failed",
-                reason="unexpected cycle error; no last_seen state was advanced for unsent posts",
-                detail=f"{type(e).__name__}: {e}",
-            )
-        finally:
-            if _shared_pool:
-                self._end_twitter_job("TweetWatcher")
+        if self.is_ready():
+            await twittrapi.deliver_pending(self)
 
-    @tweet_watcher_task.before_loop
-    async def before_tweet_watcher(self):
-        await self.wait_until_ready()
-        delay = float(getattr(config, "TWEET_WATCHER_STARTUP_DELAY_SEC", 5.0) or 0.0)
-        if delay > 0:
-            await asyncio.sleep(delay)
-
-    @tasks.loop(hours=config.IPROYAL_BALANCE_CHECK_HOURS)
-    async def iproyal_balance_task(self):
-        try:
-            from trackers.iproyal_balance import check_and_notify
-
-            await check_and_notify(self)
-        except Exception as exc:
-            event(
-                "PROXY",
-                "BALANCE_CHECK",
-                status="failed",
-                provider="IPRoyal",
-                detail=f"{type(exc).__name__}: {exc}",
-            )
-
-    @iproyal_balance_task.before_loop
-    async def before_iproyal_balance_task(self):
-        await self.wait_until_ready()
-        await asyncio.sleep(10)
+    @tasks.loop(seconds=60)
+    async def tweet_recovery_task(self):
+        await twittrapi.recover_events()
 
     # ─────────────────────────────────────────────────────────────────────────
     # CT DOMAIN WATCHER  (certificate transparency → new crypto domains)
@@ -3304,7 +3164,7 @@ class BlockBrainBot(commands.Bot):
     @x_project_first_search_task.before_loop
     async def before_x_project_first_search_task(self):
         await self.wait_until_ready()
-        # Start well after the first brain scan/TweetWatcher pass so XSearch does
+        # Start well after the first brain scan so XSearch does
         # not take the shared Twitter pool immediately after deploy.
         delay = float(getattr(config, "X_PROJECT_SEARCH_STARTUP_DELAY_SEC", 360.0) or 0.0)
         jitter = random.uniform(0.0, 60.0) if delay > 0 else 0.0
@@ -4667,174 +4527,19 @@ class WalletCommands(commands.Cog):
         else:
             await interaction.response.send_message(f"❌ Wallet `{address}` not found in database.")
 
-    # ── Tweet Watcher Commands ────────────────────────────────────────────────
-
-    @app_commands.command(name="watch_x", description="Add an X account to the tweet watcher")
-    @app_commands.describe(
-        handle="The X handle to watch (e.g. elonmusk)",
-        post_latest="Immediately post the latest fetched tweet/RT and use it as the baseline.",
-    )
-    async def watch_x(self, interaction: Interaction, handle: str, post_latest: bool = True):
-        await interaction.response.defer(thinking=True)
-        try:
-            from trackers.tweet_watcher import add_watched_handle, post_latest_for_handle
-            ok, msg = await add_watched_handle(handle)
-            if ok and post_latest:
-                latest_ok, latest_msg = await post_latest_for_handle(
-                    self.bot,
-                    self.bot.twitter_watcher,
-                    handle=handle,
-                    update_state=True,
-                    fallback_twitter_client=self.bot.twitter,
-                )
-                if latest_ok:
-                    await interaction.followup.send(f"{msg}\nLatest baseline posted: {latest_msg}")
-                else:
-                    await interaction.followup.send(f"{msg}\nLatest baseline failed: {latest_msg}")
-            elif ok:
-                await interaction.followup.send(msg)
-            else:
-                await interaction.followup.send(f"❌ {msg}", ephemeral=True)
-        except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
-
-    @app_commands.command(name="unwatch_x", description="Remove an X account from the tweet watcher")
-    @app_commands.describe(handle="The X handle to stop watching")
-    async def unwatch_x(self, interaction: Interaction, handle: str):
-        try:
-            from trackers.tweet_watcher import remove_watched_handle
-            ok, msg = await remove_watched_handle(handle)
-            await interaction.response.send_message(msg)
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
-
-    @app_commands.command(name="list_watched_x", description="List all X accounts being watched")
-    async def list_watched_x(self, interaction: Interaction):
-        try:
-            from trackers.tweet_watcher import list_watched_handles
-            watched = list_watched_handles()
-            if not watched:
-                await interaction.response.send_message("📭 No X accounts are being watched.")
-                return
-            lines = []
-            for w in watched:
-                ts = w.get("last_checked_at", "never")
-                tid = w.get("last_seen_tweet_id", "none")
-                lines.append(f"• `@{w['handle']}` — last check: {ts}  — last tweet: {tid[:12] if tid else 'none'}...")
-            embed = Embed(title="🐦 Tweet Watcher — Watched Accounts", description="\n".join(lines), color=0x1DA1F2)
-            await interaction.response.send_message(embed=embed)
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
-
-    @app_commands.command(name="force_check_x", description="Manually trigger a tweet watcher check now")
-    async def force_check_x(self, interaction: Interaction):
-        await interaction.response.defer(thinking=True)
-        try:
-            from trackers.tweet_watcher import check_watched_accounts
-            fallback = None
-            if getattr(config, "TWEET_WATCHER_FALLBACK_TO_BRAIN_POOL", True):
-                fallback = self.bot.twitter
-            posted = await check_watched_accounts(
-                self.bot,
-                self.bot.twitter_watcher,
-                fallback_twitter_client=fallback,
-            )
-            await interaction.followup.send(f"✅ Check complete. Posted {posted} new tweet(s).")
-        except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
-
-    @app_commands.command(name="test_watch_x", description="Post the latest fetched tweet/RT for a watched X account")
-    @app_commands.describe(
-        handle="Optional X handle. Leave empty to use the first watched account.",
-        update_state="Also set this tweet as last seen after posting the test.",
-    )
-    async def test_watch_x(
-        self,
-        interaction: Interaction,
-        handle: Optional[str] = None,
-        update_state: bool = False,
-    ):
-        await interaction.response.defer(thinking=True)
-        try:
-            from trackers.tweet_watcher import post_latest_for_handle
-
-            ok, msg = await post_latest_for_handle(
-                self.bot,
-                self.bot.twitter_watcher,
-                handle=handle,
-                update_state=update_state,
-                fallback_twitter_client=self.bot.twitter,
-            )
-            if ok:
-                await interaction.followup.send(f"✅ {msg}", ephemeral=True)
-            else:
-                await interaction.followup.send(f"❌ {msg}", ephemeral=True)
-        except Exception as e:
-            await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
-
-    @commands.command(name="test_watch_x")
-    @commands.has_permissions(manage_guild=True)
-    async def test_watch_x_prefix(self, ctx: commands.Context, handle: Optional[str] = None):
-        """Prefix fallback for deployments where slash sync is unavailable."""
-        try:
-            from trackers.tweet_watcher import post_latest_for_handle
-
-            async with ctx.typing():
-                ok, msg = await post_latest_for_handle(
-                    self.bot,
-                    self.bot.twitter_watcher,
-                    handle=handle,
-                    update_state=False,
-                    fallback_twitter_client=self.bot.twitter,
-                )
-            await ctx.reply(f"{'✅' if ok else '❌'} {msg}", mention_author=False)
-        except Exception as error:
-            await ctx.reply(f"❌ Error: {error}", mention_author=False)
-
-
-    @app_commands.command(name="x_session_health", description="Show X/Twikit session health and degraded mode")
+    @app_commands.command(name="x_session_health", description="Show TwittrAPI webhook and recovery status")
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.checks.cooldown(1, 10)
     async def x_session_health(self, interaction: Interaction):
-        try:
-            text = self._x_session_health_text()
-            if text is None:
-                await interaction.response.send_message("X session health is unavailable.", ephemeral=True)
-                return
-            await interaction.response.send_message(text, ephemeral=True)
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True)
-
-    def _x_session_health_text(self) -> Optional[str]:
-        tw = getattr(self.bot, "twitter_watcher", None) or getattr(self.bot, "twitter", None)
-        if not tw or not hasattr(tw, "session_health_snapshot"):
-            return None
-        rows = tw.session_health_snapshot()
-        degraded = tw.degraded_mode_summary() if hasattr(tw, "degraded_mode_summary") else "unknown"
-        lines = [f"Degraded mode: `{degraded}`"]
-        now = time.time()
-        for row in rows[:10]:
-            backoff = max(0, int(float(row.get("backoff_until_ts") or 0.0) - now))
-            status = "blocked" if row.get("rate_limited") else (f"backoff {backoff}s" if backoff > 0 else "ready")
-            reason = str(row.get("last_failure_reason") or "")
-            if len(reason) > 60:
-                reason = reason[:57] + "..."
-            lines.append(
-                f"`{row['health_score']:>4}` {status} "
-                f"ok={row['success_count']} fail={row['failure_count']} "
-                f"{row['label']}"
-                + (f" | {reason}" if reason else "")
-            )
-        return "\n".join(lines)[:1900]
+        await interaction.response.send_message(twittrapi.health(), ephemeral=True)
 
     @commands.command(name="x_session_health")
+    @commands.guild_only()
     @commands.has_permissions(manage_guild=True)
+    @commands.cooldown(1, 10, commands.BucketType.user)
     async def x_session_health_prefix(self, ctx: commands.Context):
-        """Prefix fallback for deployments where slash sync is unavailable."""
-        try:
-            text = self._x_session_health_text()
-            await ctx.reply(text or "X session health is unavailable.", mention_author=False)
-        except Exception as error:
-            await ctx.reply(f"❌ Error: {error}", mention_author=False)
-
+        await ctx.reply(twittrapi.health(), mention_author=False)
 
     @app_commands.command(name="clean_channel", description="Admin: delete recent messages from a channel")
     @app_commands.default_permissions(manage_messages=True)

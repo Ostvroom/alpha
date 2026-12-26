@@ -2097,14 +2097,14 @@ def get_inactive_hva_analysis():
 
 def get_tweet_watcher_state(handle: str) -> Optional[dict]:
     """Return last_seen_tweet_id and last_checked_at for a watched handle."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT twitter_id, last_seen_tweet_id, last_checked_at FROM tweet_watcher_state WHERE handle = ?",
-        (handle.lower(),),
-    )
-    row = cursor.fetchone()
-    conn.close()
+    conn = sqlite3.connect(DB_PATH, timeout=1)
+    try:
+        row = conn.execute(
+            "SELECT twitter_id, last_seen_tweet_id, last_checked_at FROM tweet_watcher_state WHERE handle = ?",
+            (handle.lower(),),
+        ).fetchone()
+    finally:
+        conn.close()
     if row:
         return {"twitter_id": row[0], "last_seen_tweet_id": row[1], "last_checked_at": row[2]}
     return None

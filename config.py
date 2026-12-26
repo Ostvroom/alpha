@@ -425,19 +425,10 @@ WALLET_TRACKER_SHOW_WALLET_CLASS = _env_flag("WALLET_TRACKER_SHOW_WALLET_CLASS",
 # Tweet Watcher — monitor specific X accounts and auto-post new tweets to Discord
 TWEET_WATCHER_CHANNEL_ID = int(os.getenv("TWEET_WATCHER_CHANNEL_ID", "0") or 0)
 TWEET_WATCHER_ROLE_ID = int(os.getenv("TWEET_WATCHER_ROLE_ID", "0") or 0)
-# This deployment's watcher cadence is intentionally fixed at five minutes.
-# Render still has a legacy TWEET_WATCHER_INTERVAL_MIN=15 value; leaving this
-# env-driven would silently keep production at 15 minutes after code deploys.
-TWEET_WATCHER_INTERVAL_MIN = 5
 TWEET_WATCHER_ENABLED = _env_flag("TWEET_WATCHER_ENABLED", "1")
-TWEET_WATCHER_VERBOSE = _env_flag("TWEET_WATCHER_VERBOSE", "0")
-try:
-    TWEET_WATCHER_HANDLE_TIMEOUT_SEC = max(
-        5.0,
-        min(90.0, float(os.getenv("TWEET_WATCHER_HANDLE_TIMEOUT_SEC", "45") or "45")),
-    )
-except ValueError:
-    TWEET_WATCHER_HANDLE_TIMEOUT_SEC = 45.0
+TWITTRAPI_API_KEY = os.getenv("TWITTRAPI_API_KEY", "").strip()
+TWITTRAPI_WEBHOOK_SECRET = os.getenv("TWITTRAPI_WEBHOOK_SECRET", "").strip()
+TWITTRAPI_HANDLE = os.getenv("TWITTRAPI_HANDLE", "v3lcor3").strip().lstrip("@").lower()
 WALLET_TRACKER_SHOW_WALLET_SCORE = _env_flag("WALLET_TRACKER_SHOW_WALLET_SCORE", "1")
 WALLET_TRACKER_SHOW_ALPHA_SIGNAL = _env_flag("WALLET_TRACKER_SHOW_ALPHA_SIGNAL", "1")
 try:
@@ -545,24 +536,8 @@ LOG_TWITTER_SESSION_HEALTH = _env_flag("LOG_TWITTER_SESSION_HEALTH", "0")
 LOG_TWITTER_TIMELINE_FETCH = _env_flag("LOG_TWITTER_TIMELINE_FETCH", "0")
 # Proxy/backoff chatter (522, rotated proxy, WAIT 429, soft CF403) — off by default for cleaner logs.
 LOG_TWITTER_PROXY_BACKOFF = _env_flag("LOG_TWITTER_PROXY_BACKOFF", "0")
-# Prevent the HVA brain scan, keyword search, and TweetWatcher from competing for
-# the same Twikit/Scweet session pool. This trades occasional skipped ticks for
-# fewer timeout cascades and fewer burned cookie/proxy sessions.
+# Prevent overlapping legacy Brain Scan and keyword search jobs.
 TWITTER_BACKGROUND_EXCLUSIVE_MODE = _env_flag("TWITTER_BACKGROUND_EXCLUSIVE_MODE", "1")
-
-# ── Separate X session pools: TweetWatcher gets its own cookies/proxies so it can
-# never stall the Brain scan (and vice-versa). Comma-separated cookie filenames. ──
-TWEET_WATCHER_SEPARATE_POOL = _env_flag("TWEET_WATCHER_SEPARATE_POOL", "1")
-# A reserved watcher pool keeps alerts responsive, but two bad reserved sessions
-# must not make the watcher blind while the larger BrainScan pool is healthy.
-TWEET_WATCHER_FALLBACK_TO_BRAIN_POOL = _env_flag("TWEET_WATCHER_FALLBACK_TO_BRAIN_POOL", "1")
-# Filename-agnostic: reserve the LAST N loaded sessions for the watcher; the Brain
-# keeps the rest. Auto-disabled if there aren't enough sessions to split.
-TWEET_WATCHER_SESSION_COUNT = max(1, _env_int("TWEET_WATCHER_SESSION_COUNT", 2))
-# Proxy ranges: Brain takes [0:split], Watcher takes [split:]. With 10 proxies, split=8.
-TWEET_WATCHER_PROXY_SPLIT = max(1, _env_int("TWEET_WATCHER_PROXY_SPLIT", 8))
-# TweetWatcher is real-time user-facing traffic, so start it quickly after deploy.
-TWEET_WATCHER_STARTUP_DELAY_SEC = max(0.0, min(900.0, _env_float("TWEET_WATCHER_STARTUP_DELAY_SEC", 5.0)))
 
 # IPRoyal residential traffic monitor. The API token comes from IPRoyal
 # Dashboard -> Settings -> API. Never reuse the proxy password as this token.
@@ -573,11 +548,6 @@ IPROYAL_WARNING_GB = max(0.0, _env_float("IPROYAL_WARNING_GB", 2.0))
 IPROYAL_CRITICAL_GB = max(0.0, min(IPROYAL_WARNING_GB, _env_float("IPROYAL_CRITICAL_GB", 0.5)))
 
 X_PROJECT_SEARCH_STARTUP_DELAY_SEC = max(0.0, min(1800.0, _env_float("X_PROJECT_SEARCH_STARTUP_DELAY_SEC", 360.0)))
-BRAIN_SCAN_YIELD_TO_TWEET_WATCHER = _env_flag("BRAIN_SCAN_YIELD_TO_TWEET_WATCHER", "1")
-BRAIN_SCAN_TWEET_WATCHER_YIELD_SEC = max(
-    5.0,
-    min(180.0, _env_float("BRAIN_SCAN_TWEET_WATCHER_YIELD_SEC", 75.0)),
-)
 # Master switch for chatty routine heartbeats (mint polling, live-mint feed,
 # wallet "scan complete", per-session login lines). OFF by default so the logs
 # show only meaningful events (brain scan, discoveries, blocks, errors).
@@ -673,7 +643,6 @@ HVA_AUTOPRUNE_MIN_SCANS = max(3, min(200, _env_int("HVA_AUTOPRUNE_MIN_SCANS", 50
 # If old prune state leaves too few configured HVAs active, revive dead config
 # handles. Default 50% means a 100-HVA list will not collapse to 10 active scans.
 HVA_AUTOPRUNE_MIN_ACTIVE_RATIO = max(0.0, min(1.0, _env_float("HVA_AUTOPRUNE_MIN_ACTIVE_RATIO", 0.50)))
-BRAIN_SCAN_SKIP_MENTIONS_WHEN_TWEET_WATCHER_ACTIVE = _env_flag("BRAIN_SCAN_SKIP_MENTIONS_WHEN_TWEET_WATCHER_ACTIVE", "1")
 BRAIN_SCAN_DEGRADED_BATCH_SIZE = max(1, min(10, _env_int("BRAIN_SCAN_DEGRADED_BATCH_SIZE", 2)))
 BRAIN_SCAN_DEGRADED_TIMELINE_COUNT = max(3, min(15, _env_int("BRAIN_SCAN_DEGRADED_TIMELINE_COUNT", 8)))
 BRAIN_SCAN_DEGRADED_SKIP_MENTIONS = _env_flag("BRAIN_SCAN_DEGRADED_SKIP_MENTIONS", "1")

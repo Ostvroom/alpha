@@ -1,0 +1,35 @@
+# Velcor3 — Discord community and X alerts
+
+Use Python 3.11+ and install with `python -m pip install -r requirements.txt`.
+Keep the existing Discord and community settings. Use Render Environment secrets
+or a local untracked .env (see .env.example). Run `python main.py` with one
+bot instance and persistent DATA_DIR storage. Never put API keys in Git or Discord.
+
+## TwittrAPI setup
+
+1. In https://app.twittrapi.com/ open Monitors, select the free Standard plan,
+   and add the public account v3lcor3. Confirm monitoring is active. Select
+   reply, repost and quote filters there. The default includes all three.
+2. Copy the direct API key (not RapidAPI) to TWITTRAPI_API_KEY in Render.
+   Keep TWEET_WATCHER_CHANNEL_ID and TWEET_WATCHER_ROLE_ID. Verify the bot can
+   view the channel, send messages, embed links and mention the chosen role.
+3. Deploy the new code with the API key. Recovery reads /monitors/events
+   every minute; the first run looks back ten minutes, skipping posts at or
+   below the previous watcher's last seen ID. Future pulls resume from the
+   saved cursor. The provider retains events for seven days from detection.
+4. Register a webhook in Monitors using the **bot service's** HTTPS URL plus
+   /hooks/twittrapi (no trailing slash, no redirects, not a Discord webhook).
+   Save its signing secret verbatim in TWITTRAPI_WEBHOOK_SECRET and redeploy.
+   A signed test should return 204 and log WEBHOOK kind=test, with no ping.
+5. Check `!velcor3 x_session_health` as a server manager. Verify a new post
+   reaches the channel once with both engagement buttons. POSTED includes
+   delay_seconds. An empty event feed alone does not prove an active monitor.
+   Remove old proxy/cookie secrets only after verification and only if unused.
+
+Manage subscriptions in the provider dashboard, not the retired watch_x,
+unwatch_x, force_check_x or test_watch_x commands. The webhook and recovery
+feed share the same source; recovery cannot find a tweet the provider missed.
+Health checks still use GET /. No monitor credentials disables only X alerts.
+
+Run offline checks: `python -m unittest discover -s scripts -p test_twittrapi.py`.
+Provider protocol: https://www.twittrapi.com/docs/monitoring

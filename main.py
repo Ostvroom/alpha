@@ -73,14 +73,12 @@ def _print_startup_paths() -> None:
 
     ensure_dirs()
     db_bb = Path(DATA_DIR) / "block_brain.db"
-    cookie_count = len(list(Path(DATA_DIR).glob("cookies*.json")))
     event(
         "BOOT",
         "STORAGE",
         status="ready",
         data_dir=DATA_DIR,
         database="existing" if db_bb.is_file() else "new",
-        x_cookie_files=cookie_count,
     )
     if getattr(config, "VELCOR3_VERBOSE_LOGS", False):
         print(f"[Velcor3] BASE_DIR={BASE_DIR} | CWD={os.getcwd()}", flush=True)
@@ -123,6 +121,24 @@ def _start_website_server() -> None:
 
             def do_GET(self):
                 self._ok()
+
+            def do_POST(self):
+                from trackers import twittrapi
+                if self.path != "/hooks/twittrapi":
+                    self.send_error(404)
+                    return
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    size = 0
+                if not 0 < size <= 1024 * 1024 or self.headers.get("Transfer-Encoding"):
+                    self.send_error(413)
+                    return
+                self.connection.settimeout(4)
+                status = twittrapi.receive(self.headers, self.rfile.read(size))
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             def do_HEAD(self):
                 self.send_response(200)
@@ -292,7 +308,8 @@ def main():
             flush=True,
         )
 
-    _materialize_cookies_from_env()
+    if config.ENABLE_BRAIN_SCAN_FEATURE:
+        _materialize_cookies_from_env()
     _print_startup_paths()
     if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False):
         _hard_reset_token_alerts_once()
