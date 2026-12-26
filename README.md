@@ -14,13 +14,19 @@ bot instance and persistent DATA_DIR storage. Never put API keys in Git or Disco
    Keep TWEET_WATCHER_CHANNEL_ID and TWEET_WATCHER_ROLE_ID. Verify the bot can
    view the channel, send messages, embed links and mention the chosen role.
 3. Deploy the new code with the API key. Recovery reads /monitors/events
-   every minute; the first run looks back ten minutes, skipping posts at or
+   every 15 seconds until a signed event arrives, then every minute. After
+   24 hours without a signed event it returns to 15 seconds. API errors back
+   off to one minute. The first run looks back ten minutes, skipping posts at or
    below the previous watcher's last seen ID. Future pulls resume from the
    saved cursor. The provider retains events for seven days from detection.
 4. Register a webhook in Monitors using the **bot service's** HTTPS URL plus
    /hooks/twittrapi (no trailing slash, no redirects, not a Discord webhook).
    Save its signing secret verbatim in TWITTRAPI_WEBHOOK_SECRET and redeploy.
    A signed test should return 204 and log WEBHOOK kind=test, with no ping.
+   For a rejection, check the HTTP status and reason in the logs. A signature
+   mismatch means the received body did not verify with the configured secret.
+   Never share the secret. No matching request log means check delivery history
+   and routing before changing credentials.
 5. Check `!velcor3 x_session_health` as a server manager. Verify a new post
    reaches the channel once with both engagement buttons. POSTED includes
    delay_seconds. An empty event feed alone does not prove an active monitor.

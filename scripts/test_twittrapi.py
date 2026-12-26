@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiohttp.test_utils import TestClient, TestServer
+
 import engagement
 from trackers import twittrapi as tw
 
@@ -41,6 +43,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temp.cleanup)
         self.addCleanup(patch.stopall)
         patch.object(tw, "DB", Path(temp.name) / "test.db").start()
+        patch.object(tw, "_last_rejection", None).start()
         patch.object(tw.database, "get_tweet_watcher_state",
                      return_value={"last_seen_tweet_id": "100"}).start()
         patch.multiple(tw.config, TWITTRAPI_WEBHOOK_SECRET="secret", TWITTRAPI_API_KEY="test",
@@ -50,6 +53,37 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         self.lookup = patch.object(engagement, "get_tweet_for_message", return_value=True).start()
         self.bot = MagicMock()
         self.bot.safe_send = AsyncMock(return_value=SimpleNamespace(id=88))
+
+    async def test_http_chunked_signed_test_and_rejections(self):
+        raw = b'{"event": "test"}'
+        ts = str(int(time.time()))
+        sig = hmac.new(b"secret", ts.encode() + b"." + raw, hashlib.sha256).hexdigest()
+        headers = {"X-TwittrAPI-Signature": f"t={ts},v1={sig}", "X-TwittrAPI-Event": "test"}
+        path = "/hooks/twittrapi"
+        async with TestClient(TestServer(tw.http_app())) as client:
+            self.assertEqual((await client.get("/")).status, 200)
+            self.assertEqual((await client.post(path, data=raw)).status, 401)
+            self.assertIn("missing signature", tw.health())
+            bad = await client.post(path, data=raw + b" ", headers=headers)
+            self.assertEqual(bad.status, 401)
+            self.assertIn("signature mismatch", tw.health())
+            self.assertNotIn(sig, tw.health())
+            good = await client.post(path, data=raw, headers=headers, chunked=True)
+            self.assertEqual(good.status, 204)
+            self.assertNotIn("Last rejection", tw.health())
+            self.assertEqual((await client.post(path + "/", data=raw, headers=headers)).status, 204)
+        await tw.deliver_pending(self.bot)
+        self.bot.safe_send.assert_not_awaited()
+
+    async def test_pull_cadence_and_error_backoff(self):
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            get = session.return_value.__aenter__.return_value.get = MagicMock()
+            get.side_effect = [page([], None), page([], None), TimeoutError()]
+            self.assertEqual(await tw.recover_events(), 15)
+            self.assertEqual(webhook({}, kind="test"), 204)
+            self.assertEqual(await tw.recover_events(), 60)
+            self.assertEqual(await tw.recover_events(), 60)
+            self.assertIn("TimeoutError", tw.health())
 
     async def test_signature_scope_and_test_event(self):
         self.assertEqual(webhook(tweet(), key="wrong"), 401)

@@ -539,14 +539,6 @@ LOG_TWITTER_PROXY_BACKOFF = _env_flag("LOG_TWITTER_PROXY_BACKOFF", "0")
 # Prevent overlapping legacy Brain Scan and keyword search jobs.
 TWITTER_BACKGROUND_EXCLUSIVE_MODE = _env_flag("TWITTER_BACKGROUND_EXCLUSIVE_MODE", "1")
 
-# IPRoyal residential traffic monitor. The API token comes from IPRoyal
-# Dashboard -> Settings -> API. Never reuse the proxy password as this token.
-IPROYAL_API_TOKEN = (os.getenv("IPROYAL_API_TOKEN") or "").strip()
-IPROYAL_ALERT_USER_IDS = parse_user_ids("IPROYAL_ALERT_USER_IDS") or BOT_OWNER_IDS
-IPROYAL_BALANCE_CHECK_HOURS = max(0.25, min(24.0, _env_float("IPROYAL_BALANCE_CHECK_HOURS", 6.0)))
-IPROYAL_WARNING_GB = max(0.0, _env_float("IPROYAL_WARNING_GB", 2.0))
-IPROYAL_CRITICAL_GB = max(0.0, min(IPROYAL_WARNING_GB, _env_float("IPROYAL_CRITICAL_GB", 0.5)))
-
 X_PROJECT_SEARCH_STARTUP_DELAY_SEC = max(0.0, min(1800.0, _env_float("X_PROJECT_SEARCH_STARTUP_DELAY_SEC", 360.0)))
 # Master switch for chatty routine heartbeats (mint polling, live-mint feed,
 # wallet "scan complete", per-session login lines). OFF by default so the logs
@@ -572,7 +564,7 @@ X_PROJECT_SEARCH_MAX_CANDIDATES_PER_CYCLE = max(5, min(80, _env_int("X_PROJECT_S
 X_PROJECT_SEARCH_KEYWORD_TIMEOUT_SEC = max(10.0, min(90.0, _env_float("X_PROJECT_SEARCH_KEYWORD_TIMEOUT_SEC", 20.0)))
 X_PROJECT_SEARCH_KEYWORD_RETRIES = max(0, min(4, _env_int("X_PROJECT_SEARCH_KEYWORD_RETRIES", 0)))
 # Hard wall-clock budget for one keyword-search cycle. Keeps XSearch from
-# overlapping the next cycle or starving HVA/TweetWatcher traffic when X is slow.
+# overlapping the next cycle or starving HVA traffic when X is slow.
 X_PROJECT_SEARCH_CYCLE_BUDGET_SEC = max(60.0, min(1800.0, _env_float("X_PROJECT_SEARCH_CYCLE_BUDGET_SEC", 90.0)))
 # Internal client cap for Scweet/Twikit search calls. This is intentionally lower
 # than the task-level keyword timeout so fallback/cleanup still has room to run.

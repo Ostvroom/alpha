@@ -1,5 +1,7 @@
 """One-account TwittrAPI monitor. Both intake paths feed the same durable queue."""
 from __future__ import annotations
+
+import asyncio
 import hashlib
 import hmac
 import json
@@ -66,7 +68,7 @@ def _queue(db, item, source):
     tweet = item["tweet"]
     author = tweet["author"]
     if author["username"].lower().lstrip("@") != config.TWITTRAPI_HANDLE:
-        return
+        return "other account"
     tid = str(item["tweetId"])
     if (not re.fullmatch(r"[0-9]{1,20}", tid) or tid != str(tweet["id"])
             or str(author["id"]) != str(item["monitoredUserId"])):
@@ -74,44 +76,106 @@ def _queue(db, item, source):
     handle = config.TWITTRAPI_HANDLE
     previous = db.execute("SELECT legacy_id FROM monitor WHERE handle=?", (handle,)).fetchone()[0]
     if previous.isdecimal() and int(tid) <= int(previous):
-        return
+        return "already posted before migration"
     created = int(datetime.fromisoformat(item["tweetCreatedAt"].replace("Z", "+00:00")).timestamp())
-    db.execute("INSERT OR IGNORE INTO alerts(tweet,handle,created,source) VALUES(?,?,?,?)",
-               (tid, handle, created, source))
+    inserted = db.execute(
+        "INSERT OR IGNORE INTO alerts(tweet,handle,created,source) VALUES(?,?,?,?)",
+        (tid, handle, created, source),
+    )
+    return "queued" if inserted.rowcount else "duplicate"
 
 
-def _valid_signature(header, body, secret):
+# Only fixed reason codes enter diagnostics. Never log requests, keys or signatures.
+_last_rejection = None
+
+
+def _reject(status, reason):
+    global _last_rejection
+    now = int(time.time())
+    previous = _last_rejection
+    # Avoid flooding the logs when the public endpoint is probed repeatedly.
+    if previous is None or previous[1] != reason or now - previous[0] >= 60:
+        _last_rejection = (now, reason, status)
+        event("X-WATCHER", "WEBHOOK", status="rejected", http=status, reason=reason)
+    return status
+
+
+def _signature_error(header, body, secret):
+    if not header:
+        return "missing signature"
     parts = dict(p.strip().split("=", 1) for p in header.split(",") if "=" in p)
     stamp, sig = parts.get("t", ""), parts.get("v1", "")
-    if not re.fullmatch(r"[0-9]{1,12}", stamp) or abs(time.time() - int(stamp)) > 300:
-        return False
+    if not re.fullmatch(r"[0-9]{1,12}", stamp) or not re.fullmatch(r"[0-9a-fA-F]{64}", sig):
+        return "invalid signature format"
+    if abs(time.time() - int(stamp)) > 300:
+        return "timestamp outside 5 minute window"
     expected = hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256)
-    return sig.isascii() and hmac.compare_digest(expected.hexdigest(), sig)
+    if not hmac.compare_digest(expected.hexdigest(), sig.lower()):
+        return "signature mismatch"
+    return None
 
 
 def receive(headers, body):
-    """Called by the health server's HTTP thread. Never wait for Discord here."""
+    """Validate the original request bytes before parsing or writing to SQLite."""
     secret = config.TWITTRAPI_WEBHOOK_SECRET
-    if disabled_reason() or not secret:
-        return 503
-    if not _valid_signature(headers.get("X-TwittrAPI-Signature", ""), body, secret):
-        return 401
+    if not secret or disabled_reason():
+        return _reject(503, "webhook disabled or secret missing")
+    error = _signature_error(headers.get("X-TwittrAPI-Signature", ""), body, secret)
+    if error:
+        return _reject(401, error)
     try:
-        kind = headers.get("X-TwittrAPI-Event")
+        kind = headers.get("X-TwittrAPI-Event", "").strip().lower()
+        if kind not in {"tweet", "test"}:
+            return _reject(400, "unsupported event header")
+        result = "test"
         with _store() as db:
             if kind == "tweet":
-                _queue(db, json.loads(body), "webhook")
-            elif kind != "test":
-                return 400
+                item = json.loads(body)
+                if item.get("event") != "tweet":
+                    return _reject(400, "unexpected tweet event body")
+                result = _queue(db, item, "webhook")
             db.execute("UPDATE monitor SET last_hook=? WHERE handle=?",
                        (int(time.time()), config.TWITTRAPI_HANDLE))
-        event("X-WATCHER", "WEBHOOK", status="accepted", kind=kind)
+        event("X-WATCHER", "WEBHOOK", status="accepted", kind=kind, result=result)
         return 204
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        return 400
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return _reject(400, "invalid tweet payload")
     except sqlite3.Error:
-        event("X-WATCHER", "WEBHOOK", status="retry", reason="queue storage unavailable")
-        return 503
+        return _reject(503, "queue storage unavailable")
+
+
+def http_app():
+    """Accept fixed-length and chunked bodies. Acknowledge after durable intake."""
+    from aiohttp import web
+
+    async def health_check(request):
+        return web.Response(text="Velcor3 bot online")
+
+    async def webhook(request):
+        try:
+            body = await asyncio.wait_for(request.read(), timeout=2)
+            status = await asyncio.to_thread(receive, request.headers, body)
+        except web.HTTPRequestEntityTooLarge:
+            status = _reject(413, "body too large")
+        except asyncio.TimeoutError:
+            status = _reject(408, "body read timeout")
+        except (ConnectionError, aiohttp.ClientPayloadError):
+            status = _reject(400, "incomplete request")
+        return web.Response(status=status)
+
+    app = web.Application(client_max_size=1024 * 1024)
+    for path in ("/hooks/twittrapi", "/hooks/twittrapi/"):
+        app.router.add_post(path, webhook)
+    app.router.add_get("/{path:.*}", health_check)
+    return app
+
+
+def recovery_interval(row):
+    if row["pull_error"]:
+        return 60
+    if not row["last_hook"] or time.time() - row["last_hook"] > 86400:
+        return 15
+    return 60
 
 
 async def recover_events():
@@ -119,7 +183,8 @@ async def recover_events():
     handle = config.TWITTRAPI_HANDLE
     try:
         with _store() as db:
-            since = db.execute("SELECT since FROM monitor WHERE handle=?", (handle,)).fetchone()[0]
+            state = db.execute("SELECT * FROM monitor WHERE handle=?", (handle,)).fetchone()
+            since = state["since"]
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
             for _ in range(10):
                 async with session.get(API, params={"since": since, "limit": 100},
@@ -133,13 +198,17 @@ async def recover_events():
                 if not isinstance(items, list) or (items and not cursor.isdecimal()):
                     raise ValueError("invalid monitor response")
                 with _store() as db:
-                    for item in items:
-                        _queue(db, item, "recovery")
+                    queued = sum(_queue(db, item, "recovery") == "queued" for item in items)
                     db.execute("UPDATE monitor SET since=?,last_pull=?,pull_error=NULL WHERE handle=?",
                                (cursor, int(time.time()), handle))
+                if queued or not state["last_pull"] or state["pull_error"]:
+                    event("X-WATCHER", "RECOVERY", status="ok", queued=queued)
                 if not page.get("hasMore") or cursor == since:
                     break
                 since = cursor
+        with _store() as db:
+            state = db.execute("SELECT * FROM monitor WHERE handle=?", (handle,)).fetchone()
+        return recovery_interval(state)
     except Exception as exc:
         reason = str(exc) if type(exc) is RuntimeError and re.fullmatch(r"HTTP \d+", str(exc)) else type(exc).__name__
         event("X-WATCHER", "RECOVERY", status="retry", reason=reason,
@@ -149,7 +218,7 @@ async def recover_events():
                 db.execute("UPDATE monitor SET pull_error=? WHERE handle=?", (reason, handle))
         except sqlite3.Error:
             pass
-
+        return 60
 
 
 async def _deliver(bot, row):
@@ -216,8 +285,14 @@ def health():
         return f"<t:{stamp}:R>" if stamp else "none yet"
 
     hook = last(row["last_hook"]) if config.TWITTRAPI_WEBHOOK_SECRET else "off"
-    pull = last(row["last_pull"]) if config.TWITTRAPI_API_KEY else "off"
+    pull = (f"{last(row['last_pull'])} · every {recovery_interval(row)}s"
+            if config.TWITTRAPI_API_KEY else "off")
+    rejection = ""
+    if _last_rejection:
+        stamp, detail, status = _last_rejection
+        if stamp > (row["last_hook"] or 0):
+            rejection = f"Last rejection: HTTP {status} · {detail} · {last(stamp)}\n"
     return (f"TwittrAPI · @{config.TWITTRAPI_HANDLE} · pending: {pending}\n"
             f"Last signed webhook (includes tests): {hook}\n"
-            f"Last successful recovery check: {pull}\n"
+            f"{rejection}Last successful recovery check: {pull}\n"
             f"Recovery error: {row['pull_error'] or 'none'}")

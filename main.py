@@ -91,66 +91,14 @@ def _print_startup_paths() -> None:
         logging.getLogger("discord.gateway").setLevel(logging.INFO)
 
 
-def _start_website_server() -> None:
-    """
-    Minimal health endpoint so Render's web-service port check stays green.
+def _start_http_server() -> None:
+    """Keep health checks and webhook intake independent of Discord reconnects."""
+    from aiohttp import web
+    from trackers.twittrapi import http_app
 
-    The nerdsalpha.xyz site (FastAPI in website_server.py) was decoupled from
-    the bot — points now reach the staking website via staking_sync's signed
-    HTTP push, and the public site, if kept, is hosted separately. Render web
-    services still require SOMETHING bound to $PORT, so this serves a stdlib
-    HTTP server that returns 200 on every path. It pulls in no FastAPI /
-    uvicorn / Supabase weight — the bot process stays lean.
-    """
-    try:
-        port = int(os.getenv("PORT", "8000") or 8000)
-    except Exception:
-        port = 8000
-
-    try:
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-        class _Health(BaseHTTPRequestHandler):
-            def _ok(self):
-                body = b"Velcor3 bot online"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self):
-                self._ok()
-
-            def do_POST(self):
-                from trackers import twittrapi
-                if self.path != "/hooks/twittrapi":
-                    self.send_error(404)
-                    return
-                try:
-                    size = int(self.headers.get("Content-Length", "0"))
-                except ValueError:
-                    size = 0
-                if not 0 < size <= 1024 * 1024 or self.headers.get("Transfer-Encoding"):
-                    self.send_error(413)
-                    return
-                self.connection.settimeout(4)
-                status = twittrapi.receive(self.headers, self.rfile.read(size))
-                self.send_response(status)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def do_HEAD(self):
-                self.send_response(200)
-                self.end_headers()
-
-            def log_message(self, *args):
-                pass  # silence per-request access logging
-
-        event("HTTP", "HEALTH_SERVER", status="listening", port=port)
-        ThreadingHTTPServer(("0.0.0.0", port), _Health).serve_forever()
-    except Exception as e:
-        print(f"[Velcor3] Health server failed to start: {e}", flush=True)
+    port = int(os.getenv("PORT") or 8000)
+    web.run_app(http_app(), host="0.0.0.0", port=port, handle_signals=False,
+                access_log=None, print=lambda _: event("HTTP", "LISTENING", port=port))
 
 
 def _probe_discord_login_window(token: str) -> tuple[bool, float, str]:
@@ -314,9 +262,7 @@ def main():
     if getattr(config, "ENABLE_AUXILIARY_ALERT_FEEDS", False):
         _hard_reset_token_alerts_once()
 
-    # Start the website server in a background thread (shares same process = same DB)
-    web_thread = threading.Thread(target=_start_website_server, daemon=True, name="website-server")
-    web_thread.start()
+    threading.Thread(target=_start_http_server, daemon=True, name="bot-http").start()
 
     # Keep Render's health endpoint online while the bot's staking ledgers are
     # reset for launch. Discord remains disconnected, so no new local scores

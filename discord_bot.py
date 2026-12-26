@@ -2829,7 +2829,9 @@ class BlockBrainBot(commands.Bot):
 
     @tasks.loop(seconds=60)
     async def tweet_recovery_task(self):
-        await twittrapi.recover_events()
+        interval = await twittrapi.recover_events()
+        if self.tweet_recovery_task.seconds != interval:
+            self.tweet_recovery_task.change_interval(seconds=interval)
 
     # ─────────────────────────────────────────────────────────────────────────
     # CT DOMAIN WATCHER  (certificate transparency → new crypto domains)
