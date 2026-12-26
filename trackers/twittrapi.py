@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import re
 import sqlite3
 import time
@@ -20,7 +21,7 @@ from runtime_log import event
 from trackers.tweet_watcher import TweetEngageView
 
 DB = DATA_DIR / "twittrapi.db"
-API = "https://api.twittrapi.com/monitors/events"
+API = "https://api.twittrapi.com/monitors"
 
 
 def disabled_reason():
@@ -170,6 +171,53 @@ def http_app():
     return app
 
 
+async def check_delivery():
+    """Test only this service's registered endpoint, never other webhook targets."""
+    host = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if not (host and config.TWITTRAPI_WEBHOOK_SECRET and config.TWITTRAPI_API_KEY):
+        return
+    try:
+        with _store() as db:
+            row = db.execute("SELECT last_hook FROM monitor WHERE handle=?",
+                             (config.TWITTRAPI_HANDLE,)).fetchone()
+        if row["last_hook"]:
+            return
+        target = f"https://{host}/hooks/twittrapi"
+        async with aiohttp.ClientSession(headers={"X-API-KEY": config.TWITTRAPI_API_KEY},
+                                         timeout=aiohttp.ClientTimeout(total=12)) as session:
+            async with session.get(f"{API}/webhooks", allow_redirects=False) as response:
+                response.raise_for_status()
+                data = await response.json()
+            hooks = data if isinstance(data, list) else data.get("webhooks", data.get("data", []))
+            hook = next((h for h in hooks if h.get("url", "").rstrip("/") == target), None)
+            if not hook or not str(hook.get("id", "")).isdecimal():
+                event("X-WATCHER", "SELF_TEST", status="skipped", reason="no matching Render webhook")
+                return
+            if hook.get("active") is False:
+                event("X-WATCHER", "SELF_TEST", status="disabled", reason="enable webhook in Monitors")
+                return
+            if re.fullmatch(r"whsec_[0-9a-fA-F]{48}", str(hook.get("secret"))) and not hmac.compare_digest(
+                hook["secret"].encode(), config.TWITTRAPI_WEBHOOK_SECRET.encode()
+            ):
+                event("X-WATCHER", "SELF_TEST", status="warning", reason="check webhook secret in Render")
+            async with session.post(f"{API}/webhooks/{hook['id']}/test",
+                                    json={}, allow_redirects=False) as response:
+                response.raise_for_status()
+                result = await response.json()
+            # Never print provider-supplied error strings, URLs, or credentials.
+            code = result.get("statusCode")
+            latency = result.get("latencyMs")
+            error = str(result.get("error") or "").lower()
+            reason = next((s for s in ("timeout", "timed out", "refused", "dns", "blocked", "fetch failed")
+                           if s in error), None)
+            event("X-WATCHER", "SELF_TEST", status="ok" if result.get("ok") is True else "failed",
+                  http=code if isinstance(code, int) and code else "no response", reason=reason,
+                  latency_ms=latency if isinstance(latency, (int, float)) else None)
+    except Exception as exc:
+        event("X-WATCHER", "SELF_TEST", status="unavailable", reason=type(exc).__name__,
+              http=getattr(exc, "status", None))
+
+
 def recovery_interval(row):
     if row["pull_error"]:
         return 60
@@ -178,7 +226,7 @@ def recovery_interval(row):
     return 60
 
 
-async def recover_events():
+async def recover_events(*, startup=False):
     """Only the pull feed advances since, atomically with enqueuing each page."""
     handle = config.TWITTRAPI_HANDLE
     try:
@@ -187,7 +235,7 @@ async def recover_events():
             since = state["since"]
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
             for _ in range(10):
-                async with session.get(API, params={"since": since, "limit": 100},
+                async with session.get(f"{API}/events", params={"since": since, "limit": 100},
                                        headers={"X-API-KEY": config.TWITTRAPI_API_KEY},
                                        allow_redirects=False) as response:
                     if response.status != 200:
@@ -201,7 +249,7 @@ async def recover_events():
                     queued = sum(_queue(db, item, "recovery") == "queued" for item in items)
                     db.execute("UPDATE monitor SET since=?,last_pull=?,pull_error=NULL WHERE handle=?",
                                (cursor, int(time.time()), handle))
-                if queued or not state["last_pull"] or state["pull_error"]:
+                if queued or startup or not state["last_pull"] or state["pull_error"]:
                     event("X-WATCHER", "RECOVERY", status="ok", queued=queued)
                 if not page.get("hasMore") or cursor == since:
                     break

@@ -75,6 +75,33 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         await tw.deliver_pending(self.bot)
         self.bot.safe_send.assert_not_awaited()
 
+    @patch.dict(tw.os.environ, {"RENDER_EXTERNAL_HOSTNAME": "bot.onrender.com"})
+    async def test_delivery_check_scoped_silent_and_redacted(self):
+        with patch.object(tw.aiohttp, "ClientSession") as session, patch.object(tw, "event") as log:
+            client = session.return_value.__aenter__.return_value
+            listing, result = MagicMock(), MagicMock()
+            client.get = MagicMock(return_value=listing)
+            client.post = MagicMock(return_value=result)
+            other = {"id": 1, "url": "https://other.onrender.com/hooks/twittrapi"}
+            ours = {"id": 2, "url": "https://bot.onrender.com/hooks/twittrapi", "secret": "hidden"}
+            for response in (listing, result):
+                response.__aenter__.return_value.raise_for_status = MagicMock()
+            listing.__aenter__.return_value.json = AsyncMock(
+                side_effect=[{"webhooks": [other]}, {"webhooks": [other, ours]}])
+            result.__aenter__.return_value.json = AsyncMock(
+                return_value={"ok": False, "error": "timeout hidden"})
+            await tw.check_delivery()
+            client.post.assert_not_called()
+            await tw.check_delivery()
+            self.assertEqual(log.call_args.kwargs["reason"], "timeout")
+            self.assertNotIn("hidden", str(log.call_args_list))
+            self.assertEqual(webhook({}, kind="test"), 204)
+            await tw.check_delivery()
+            client.post.assert_called_once_with(f"{tw.API}/webhooks/2/test", json={}, allow_redirects=False)
+            self.assertEqual(client.get.call_count, 2)
+        await tw.deliver_pending(self.bot)
+        self.bot.safe_send.assert_not_awaited()
+
     async def test_pull_cadence_and_error_backoff(self):
         with patch.object(tw.aiohttp, "ClientSession") as session:
             get = session.return_value.__aenter__.return_value.get = MagicMock()

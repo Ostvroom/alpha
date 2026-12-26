@@ -2829,9 +2829,12 @@ class BlockBrainBot(commands.Bot):
 
     @tasks.loop(seconds=60)
     async def tweet_recovery_task(self):
-        interval = await twittrapi.recover_events()
+        interval = await twittrapi.recover_events(startup=self.tweet_recovery_task.current_loop == 0)
         if self.tweet_recovery_task.seconds != interval:
             self.tweet_recovery_task.change_interval(seconds=interval)
+        # Allow Render time to route the public hostname to the new instance.
+        if self.tweet_recovery_task.current_loop == 1 and interval == 15:
+            await twittrapi.check_delivery()
 
     # ─────────────────────────────────────────────────────────────────────────
     # CT DOMAIN WATCHER  (certificate transparency → new crypto domains)
