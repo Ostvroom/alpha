@@ -1,4 +1,5 @@
 """Offline monitor tests: no X or Discord calls and no production database."""
+import base64
 import hashlib
 import hmac
 import json
@@ -37,6 +38,32 @@ def page(items, cursor, more=False):
     return result
 
 
+def repost(*urls):
+    item = tweet()
+    item["tweet"]["retweetOf"] = {
+        "id": "77", "author": {"username": "0xRohitz"},
+        "text": "Why should you hold? @everyone <@&123456789012345678>",
+        "media": [{"type": "photo", "url": url} for url in urls],
+    }
+    return item
+
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                       "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+
+
+def image_response(data=PNG):
+    async def chunks(size):
+        yield data[:5]
+        yield data[5:]
+    result = MagicMock()
+    response = result.__aenter__.return_value = MagicMock()
+    response.status = 200
+    response.content_length = len(data)
+    response.content.iter_chunked.side_effect = chunks
+    return result
+
+
 class MonitorTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -53,6 +80,88 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         self.lookup = patch.object(engagement, "get_tweet_for_message", return_value=True).start()
         self.bot = MagicMock()
         self.bot.safe_send = AsyncMock(return_value=SimpleNamespace(id=88))
+
+    async def test_repost_gallery_and_duplicate_preserve_engagement(self):
+        urls = [f"https://pbs.twimg.com/media/pic_{i}?format=png&name=large" for i in range(5)]
+        item = repost(urls[0], *urls, "https://pbs.twimg.com.evil.example/media/fake.jpg")
+        self.assertEqual(webhook(item), 204)
+        self.assertEqual(webhook(item), 204)
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            get = session.return_value.__aenter__.return_value.get = MagicMock()
+            get.side_effect = [image_response() for _ in range(4)]
+            await tw.deliver_pending(self.bot)
+            await tw.deliver_pending(self.bot)
+            self.assertEqual([c.args[0] for c in get.call_args_list], urls[:4])
+            self.assertTrue(all(c.kwargs["allow_redirects"] is False for c in get.call_args_list))
+        self.bot.safe_send.assert_awaited_once()
+        kwargs = self.bot.safe_send.await_args.kwargs
+        self.assertEqual(len(kwargs["view"].children), 2)
+        self.assertEqual([f.filename for f in kwargs["files"]], [f"photo-{i}.png" for i in range(1, 5)])
+        self.assertEqual([f.fp.read() for f in kwargs["files"]], [PNG] * 4)
+        self.assertIn("VELCOR3 reposted @0xRohitz", kwargs["content"])
+        self.assertIn("<https://x.com/0xRohitz/status/77>", kwargs["content"])
+        self.assertIn("Why should you hold?", kwargs["content"])
+        self.assertNotIn("@everyone", kwargs["content"])
+        self.assertEqual(kwargs["content"].count("<@&"), 1)
+        self.assertTrue(kwargs["content"].startswith("<@&17>"))
+        self.register.assert_called_once_with(88, "123", "v3lcor3", "https://x.com/v3lcor3/status/123")
+        with tw._store() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reposts").fetchone()[0], 0)
+
+    async def test_single_photo_serialized_as_discord_attachment(self):
+        from discord.http import handle_message_parameters
+        webhook(repost("https://pbs.twimg.com/media/post.png"))
+        payloads = []
+
+        async def serialize(channel, **kwargs):
+            with handle_message_parameters(**kwargs) as params:
+                payload = json.loads(params.multipart[0]["value"])
+                payloads.append((payload, params.multipart[1]["value"].read()))
+            return SimpleNamespace(id=88)
+
+        self.bot.safe_send.side_effect = serialize
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            session.return_value.__aenter__.return_value.get = MagicMock(return_value=image_response())
+            await tw.deliver_pending(self.bot)
+        self.assertEqual(len(payloads), 1)
+        payload, image = payloads[0]
+        self.assertEqual(image, PNG)
+        self.assertEqual(payload["attachments"][0]["filename"], "photo-1.png")
+        self.assertEqual(len(payload["components"][0]["components"]), 2)
+        self.register.assert_called_once()
+
+    async def test_recovery_photo_upload_rejected_falls_back_to_embed(self):
+        url = "https://pbs.twimg.com/media/safe.png"
+        item = repost("https://other.example/media/foo", url)
+        self.bot.safe_send.side_effect = [
+            tw.discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "missing permission"),
+            SimpleNamespace(id=88)]
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            get = session.return_value.__aenter__.return_value.get = MagicMock()
+            get.side_effect = [page([item], "99"), image_response()]
+            await tw.recover_events()
+            await tw.deliver_pending(self.bot)
+            self.assertEqual(get.call_count, 2)
+            get.assert_called_with(url, allow_redirects=False)
+        self.assertEqual(self.bot.safe_send.await_args.kwargs["embed"].image.url, url)
+        self.register.assert_called_once()
+
+    async def test_slow_invalid_or_oversize_photos_do_not_block_alert(self):
+        url = "https://pbs.twimg.com/media/photo.jpg"
+        webhook(repost(url, url + "?name=small", url + "?name=large"))
+        with patch.object(tw.aiohttp, "ClientSession") as session, patch.object(tw, "MAX_PHOTO_BYTES", 32):
+            get = session.return_value.__aenter__.return_value.get = MagicMock()
+            get.side_effect = [TimeoutError(), image_response(b"html"), image_response()]
+            await tw.deliver_pending(self.bot)
+        self.bot.safe_send.assert_awaited_once()
+        self.assertEqual(self.bot.safe_send.await_args.kwargs["embed"].image.url, url)
+
+    async def test_no_photo_uses_original_post_link_without_download(self):
+        webhook(repost("https://pbs.twimg.com@other.example/media/test.png"))
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            await tw.deliver_pending(self.bot)
+            session.assert_not_called()
+        self.assertTrue(self.bot.safe_send.await_args.kwargs["content"].endswith("\nhttps://x.com/0xRohitz/status/77"))
 
     async def test_http_chunked_signed_test_and_rejections(self):
         raw = b'{"event": "test"}'

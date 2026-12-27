@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 import aiohttp
+import discord
 
 import config
 import database
@@ -22,6 +24,8 @@ from trackers.tweet_watcher import TweetEngageView
 
 DB = DATA_DIR / "twittrapi.db"
 API = "https://api.twittrapi.com/monitors"
+PHOTO = re.compile(r"https://pbs\.twimg\.com/media/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9]+)?(?:\?[A-Za-z0-9_=&%-]+)?")
+MAX_PHOTO_BYTES = 6 * 1024 * 1024
 
 
 def disabled_reason():
@@ -44,6 +48,10 @@ def _store():
             tweet TEXT PRIMARY KEY, handle TEXT NOT NULL, created INTEGER NOT NULL,
             source TEXT NOT NULL, attempts INTEGER DEFAULT 0, retry_at INTEGER DEFAULT 0,
             message TEXT, done INTEGER DEFAULT 0)""")
+        # Separate, short-lived metadata keeps existing alerts readable on upgrade.
+        db.execute("""CREATE TABLE IF NOT EXISTS reposts (
+            tweet TEXT PRIMARY KEY, original TEXT NOT NULL, author TEXT NOT NULL,
+            body TEXT NOT NULL, photos TEXT NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS monitor (
             handle TEXT PRIMARY KEY, since TEXT NOT NULL, legacy_id TEXT NOT NULL,
             last_hook INTEGER, last_pull INTEGER, pull_error TEXT)""")
@@ -61,6 +69,33 @@ def _store():
             db.execute("INSERT OR IGNORE INTO monitor(handle,since,legacy_id) VALUES(?,?,?)",
                        (handle, start, legacy.get("last_seen_tweet_id") or "0"))
         yield db
+
+
+def _save_repost(db, tid, tweet):
+    original = tweet.get("retweetOf")
+    if not isinstance(original, dict):
+        return
+    author = original.get("author")
+    name = str(author.get("username") or "").lstrip("@") if isinstance(author, dict) else ""
+    oid = str(original.get("id") or "")
+    if not re.fullmatch(r"[a-zA-Z0-9_]{1,15}", name) or not re.fullmatch(r"[0-9]{1,20}", oid):
+        return
+    photos = []
+    media = original.get("media") or tweet.get("media")
+    for item in media if isinstance(media, list) else []:
+        if not isinstance(item, dict) or item.get("type") != "photo":
+            continue
+        for key in ("url", "previewUrl"):
+            url = item.get(key)
+            if isinstance(url, str) and len(url) <= 1024 and PHOTO.fullmatch(url):
+                if url not in photos:
+                    photos.append(url)
+                break
+        if len(photos) == 4:
+            break
+    body = original.get("text")
+    db.execute("INSERT OR IGNORE INTO reposts VALUES (?,?,?,?,?)",
+               (tid, oid, name, body[:1800] if isinstance(body, str) else "", json.dumps(photos)))
 
 
 def _queue(db, item, source):
@@ -83,7 +118,10 @@ def _queue(db, item, source):
         "INSERT OR IGNORE INTO alerts(tweet,handle,created,source) VALUES(?,?,?,?)",
         (tid, handle, created, source),
     )
-    return "queued" if inserted.rowcount else "duplicate"
+    if inserted.rowcount:
+        _save_repost(db, tid, tweet)
+        return "queued"
+    return "duplicate"
 
 
 # Only fixed reason codes enter diagnostics. Never log requests, keys or signatures.
@@ -269,6 +307,83 @@ async def recover_events(*, startup=False):
         return 60
 
 
+async def _photo_file(session, url, index):
+    """Only fetch X CDN photos, without redirects, cookies or API credentials."""
+    if not PHOTO.fullmatch(url):
+        return None
+    try:
+        async with session.get(url, allow_redirects=False) as response:
+            if response.status != 200 or (response.content_length or 0) > MAX_PHOTO_BYTES:
+                return None
+            buf = io.BytesIO()
+            async for chunk in response.content.iter_chunked(65536):
+                if buf.tell() + len(chunk) > MAX_PHOTO_BYTES:
+                    return None
+                buf.write(chunk)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        return None
+    buf.seek(0)
+    header = buf.read(12)
+    if header.startswith(b"\xff\xd8\xff"):
+        ext = "jpg"
+    elif header.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = "png"
+    elif header.startswith(b"RIFF") and header[8:] == b"WEBP":
+        ext = "webp"
+    else:
+        return None
+    buf.seek(0)
+    return discord.File(buf, filename=f"photo-{index}.{ext}")
+
+
+async def _send_repost(bot, channel, row, prefix, view):
+    url = f"https://x.com/{row['author']}/status/{row['original']}"
+    name = "VELCOR3" if row["handle"] == "v3lcor3" else row["handle"]
+    heading = discord.utils.escape_mentions(f"🔁 **{name} reposted @{row['author']}**")
+    photos = json.loads(row["photos"])
+    files = []
+    if photos:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4),
+                                         cookie_jar=aiohttp.DummyCookieJar()) as session:
+            results = await asyncio.gather(*(_photo_file(session, u, i)
+                                             for i, u in enumerate(photos, 1)))
+            files = [file for file in results if file]
+    if len(files) < len(photos):
+        event("X-WATCHER", "PHOTOS", status="incomplete", tweet=row["tweet"],
+              downloaded=len(files), expected=len(photos))
+    # Leave image layout to Discord's attachment gallery, not X link previews.
+    if files:
+        text = discord.utils.escape_markdown(discord.utils.escape_mentions(row["body"]))
+        text = re.sub(r"https?://[^\s<>]+", r"<\g<0>>", text)
+        if len(text) > 800:
+            text = text[:799] + "…"
+        content = f"{prefix}{heading}\n{text}\n<{url}>"
+        try:
+            sent = await bot.safe_send(channel, content=content, files=files, view=view)
+            return sent, len(files)
+        except discord.HTTPException as exc:
+            # Only retry a definite file rejection, never an ambiguous send.
+            if exc.status not in (403, 413) and exc.code != 40005:
+                raise
+            event("X-WATCHER", "PHOTOS", status="upload_rejected", http=exc.status,
+                  next_action="check Attach Files permission and upload limit")
+        finally:
+            for file in files:
+                file.close()
+    if photos:
+        # A slow CDN or missing Attach Files permission needn't hide the image.
+        embed = discord.Embed(title="View original post on X", url=url,
+                              description=discord.utils.escape_markdown(row["body"])[:3000])
+        embed.set_image(url=photos[0])
+        try:
+            sent = await bot.safe_send(channel, content=prefix + heading, embed=embed, view=view)
+            return sent, "embed"
+        except discord.Forbidden:
+            pass
+    sent = await bot.safe_send(channel, content=f"{prefix}{heading}\n{url}", view=view)
+    return sent, "link"
+
+
 async def _deliver(bot, row):
     import engagement
 
@@ -279,19 +394,25 @@ async def _deliver(bot, row):
         channel_id = config.TWEET_WATCHER_CHANNEL_ID
         channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
         role = config.TWEET_WATCHER_ROLE_ID
-        content = f"<@&{role}>\n{url}" if role else url
-        sent = await bot.safe_send(channel, content=content, view=TweetEngageView())
+        prefix = f"<@&{role}>\n" if role else ""
+        view = TweetEngageView()
+        if row["original"]:
+            sent, photos = await _send_repost(bot, channel, row, prefix, view)
+        else:
+            sent = await bot.safe_send(channel, content=prefix + url, view=view)
+            photos = None
         mid = str(sent.id)
         # If engagement storage is down, retry the mapping, not the role ping.
         with _store() as db:
             db.execute("UPDATE alerts SET message=? WHERE tweet=?", (mid, tid))
         event("X-WATCHER", "POSTED", tweet=tid, message=mid, source=row["source"],
-              delay_seconds=int(time.time()) - row["created"])
+              delay_seconds=int(time.time()) - row["created"], photos=photos)
     engagement.register_tweet_post(int(mid), tid, handle, url)
     if not engagement.get_tweet_for_message(int(mid)):
         raise RuntimeError("engagement mapping unavailable")
     with _store() as db:
         db.execute("UPDATE alerts SET done=1 WHERE tweet=?", (tid,))
+        db.execute("DELETE FROM reposts WHERE tweet=?", (tid,))
 
 
 async def deliver_pending(bot):
@@ -301,7 +422,8 @@ async def deliver_pending(bot):
         with _store() as db:
             if not db.in_transaction:
                 db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT * FROM alerts WHERE handle=? AND done=0
+            row = db.execute("""SELECT * FROM alerts LEFT JOIN reposts USING(tweet)
+                WHERE handle=? AND done=0
                 AND retry_at<=? ORDER BY created, length(tweet), tweet LIMIT 1""",
                 (config.TWITTRAPI_HANDLE, now)).fetchone()
             if not row:

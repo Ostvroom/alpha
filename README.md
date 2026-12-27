@@ -32,6 +32,12 @@ bot instance and persistent DATA_DIR storage. Never put API keys in Git or Disco
    delay_seconds. An empty event feed alone does not prove an active monitor.
    Remove old proxy/cookie secrets only after verification and only if unused.
 
+Reposts link to the original author and upload up to four photos together.
+Give the bot Attach Files and Embed Links in the alerts channel. If no photo
+can be uploaded, the bot tries an image embed, then the original post link.
+POSTED reports photos as an attachment count, embed, link, or none (regular post).
+Engagement points stay tied to the monitored account's post ID.
+
 Manage subscriptions in the provider dashboard, not the retired watch_x,
 unwatch_x, force_check_x or test_watch_x commands. The webhook and recovery
 feed share the same source; recovery cannot find a tweet the provider missed.
