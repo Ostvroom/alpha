@@ -8,7 +8,8 @@ bot instance and persistent DATA_DIR storage. Never put API keys in Git or Disco
 ## Discord commands
 
 Select a slash command under VELCOR3 in Discord. Use `/help` to browse commands,
-`/ping` for latency, `/points` for member points and `/engagelb` for the leaderboard.
+`/ping` for latency, `/points` for Alpha points and caller score in this server,
+`/engagescore` for overall engagement and `/engagelb` for the leaderboard.
 Chat messages are still moderated and tracked, but never run commands.
 
 - `/alpha`: provide a link, description or image in a configured alpha channel.

@@ -496,6 +496,53 @@ def get_user_rank(discord_user_id: int) -> Optional[int]:
     return int(row["ahead"] or 0) + 1
 
 
+def get_alpha_breakdown(guild_id: int, discord_user_id: int) -> dict:
+    """Actual Alpha awards and current caller reputation for one server."""
+    import alpha_ping
+
+    uid = int(discord_user_id)
+    stats = alpha_ping.get_caller_stats(guild_id, uid, "alpha")
+    weekly_score, weekly_calls, monday = alpha_ping.get_weekly_poster_score(guild_id, uid, "alpha")
+    # Both call types use the same ledger categories. Rebuild the natural
+    # award keys from Alpha posts only, including historical awards. Never
+    # infer points from today's rates: caps, bonuses and vote edits matter.
+    with closing(_conn()) as conn:
+        conn.execute("ATTACH DATABASE ? AS calls", (str(alpha_ping.DB_PATH),))
+        ids = set()
+        for row in conn.execute(
+            "SELECT message_id FROM calls.alpha_posts "
+            "WHERE guild_id=? AND kind='alpha' AND poster_id=?", (guild_id, uid)
+        ):
+            ids.add(make_event_id("call", uid, row["message_id"]))
+        for row in conn.execute(
+            "SELECT p.id, p.poster_id, v.voter_id FROM calls.alpha_posts p "
+            "JOIN calls.alpha_votes v ON v.post_id=p.id "
+            "WHERE p.guild_id=? AND p.kind='alpha' AND (p.poster_id=? OR v.voter_id=?)",
+            (guild_id, uid, uid),
+        ):
+            if row["poster_id"] == uid:
+                ids.add(make_event_id("vote_recv", uid, row["id"], row["voter_id"]))
+            if row["voter_id"] == uid:
+                ids.add(make_event_id("vote", uid, row["id"]))
+
+        points = {"alpha_call": 0, "vote_cast": 0, "call_vote_received": 0}
+        weekly_points = 0
+        for row in conn.execute(
+            "SELECT event_id, event_type, points_delta, occurred_at FROM engagement_events "
+            "WHERE discord_user_id=? AND event_type IN ('alpha_call','vote_cast','call_vote_received')",
+            (uid,),
+        ):
+            if row["event_id"] not in ids:
+                continue
+            points[row["event_type"]] += row["points_delta"]
+            if row["occurred_at"][:10] >= monday:
+                weekly_points += row["points_delta"]
+    return {
+        **stats, "points": points, "total": sum(points.values()),
+        "weekly_points": weekly_points, "weekly_score": weekly_score, "weekly_calls": weekly_calls,
+    }
+
+
 def get_user_breakdown(discord_user_id: int) -> dict:
     """Per-member activity: totals, today, 7d, and a split by event type."""
     uid = int(discord_user_id)

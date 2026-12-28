@@ -6,6 +6,7 @@ can be broken down into the activity that produced it.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Optional
@@ -122,16 +123,56 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------------------------------------------------------- member
-    @community_command(name="points", description="Check your points or another member’s engagement")
+    @community_command(name="points", description="Show Alpha points, caller score and vote breakdown for you or another member")
     async def points(self, ctx: commands.Context, member: Optional[discord.Member] = None):
-        await self._score(ctx, member)
+        from alpha_ping import SCORE_COOK, SCORE_SKIP
+
+        target = member or ctx.author
+        await ctx.defer()
+        s = await asyncio.to_thread(engagement.get_alpha_breakdown, ctx.guild.id, target.id)
+        points = s["points"]
+        rank = f"#{s['rank']}" if s["rank"] else "Unranked"
+        approval = f"{s['approval']}%" if s["approval"] is not None else "No votes"
+        embed = discord.Embed(
+            title="Alpha points & score", description=target.mention, color=_COLOR,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_thumbnail(url=target.display_avatar.url)
+        embed.add_field(name="Alpha points", value=f"**{s['total']:,}**")
+        embed.add_field(name="Alpha score", value=f"**{s['score']:+d}**")
+        embed.add_field(name="Caller rank", value=f"**{rank}**")
+        embed.add_field(
+            name="Points breakdown",
+            value=(
+                f"Calls posted: **{points['alpha_call']:+d}**\n"
+                f"Votes cast: **{points['vote_cast']:+d}**\n"
+                f"Votes received (net): **{points['call_vote_received']:+d}**"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name=f"Caller performance · {s['calls']} {'call' if s['calls'] == 1 else 'calls'}",
+            value=(
+                f"🍳 Cook: **{s['cook']}** · ⏭️ Skip: **{s['skip']}** · Approval: **{approval}**\n"
+                f"Average score per call: **{s['average']:+.1f}**" if s["calls"] else "No Alpha calls yet."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="This week · since Monday UTC",
+            value=f"Points: **{s['weekly_points']:+d}** · Score: **{s['weekly_score']:+d}** · Calls: **{s['weekly_calls']}**",
+            inline=False,
+        )
+        best = s["best"]
+        if best:
+            url = f"https://discord.com/channels/{ctx.guild.id}/{best['channel_id']}/{best['message_id']}"
+            embed.add_field(name="Best Alpha call", value=f"[View call]({url}) · **{best['call_score']:+d}** score")
+        embed.set_footer(text=f"Alpha only · Score per vote: Cook {SCORE_COOK:+d} · Skip {SCORE_SKIP:+d}")
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     @community_command(name="engagescore", description="Show your engagement points or another member’s breakdown")
     async def engage_score(self, ctx: commands.Context,
                            member: Optional[discord.Member] = None) -> None:
-        await self._score(ctx, member)
-
-    async def _score(self, ctx: commands.Context, member: Optional[discord.Member]):
         if not ctx.guild:
             return
         target = member or ctx.author

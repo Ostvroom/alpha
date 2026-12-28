@@ -1997,7 +1997,8 @@ class VelcorFeatures(commands.Cog):
             color=discord.Color.blue(),
         )
         embed.add_field(name="Community", inline=False, value=(
-            "`/ping` · `/points` · `/engagelb` · `/engageweek` · `/engagestats` · `/invites`\n"
+            "`/points` — Alpha only · `/engagescore` — all engagement\n"
+            "`/ping` · `/engagelb` · `/engageweek` · `/engagestats` · `/invites`\n"
             "`/alpha` · `/meme` · `/alphascore` · `/memescore` · `/alphaleaderboard` · `/memeleaderboard`"
         ))
         if ctx.author.guild_permissions.manage_guild:
