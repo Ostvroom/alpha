@@ -967,7 +967,7 @@ def award_message(message) -> Tuple[bool, str, int]:
 
 def award_call_posted(discord_user_id: int, kind: str, message_id: int,
                       member=None) -> Tuple[bool, str, int]:
-    """Points for posting an !alpha / !meme call."""
+    """Points for posting an /alpha or /meme call."""
     pts = CALL_POINTS
     if member is not None:
         pts = max(1, int(round(pts * holder_multiplier(member))))

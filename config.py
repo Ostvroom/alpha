@@ -16,7 +16,7 @@ VELCOR_WELCOME_BANNER_PATH = os.getenv("VELCOR_WELCOME_BANNER_PATH", "")
 # #about-velcorians — linked in the welcome message so new members can learn more
 VELCOR_ABOUT_CHANNEL_ID = int(os.getenv("VELCOR_ABOUT_CHANNEL_ID", "1521819046922817598") or 0)
 
-# Claim-roles panel (`!velcor3 pingroles`, `!velcor3 post_claim_roles`, `/claim_roles_panel`)
+# Claim-roles panel (/pingroles or /claim_roles_panel)
 def _env_or_default(key: str, default: str) -> str:
     raw = os.getenv(key)
     if raw is None:

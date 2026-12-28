@@ -5,6 +5,20 @@ Keep the existing Discord and community settings. Use Render Environment secrets
 or a local untracked .env (see .env.example). Run `python main.py` with one
 bot instance and persistent DATA_DIR storage. Never put API keys in Git or Discord.
 
+## Discord commands
+
+Select a slash command under VELCOR3 in Discord. Use `/help` to browse commands,
+`/ping` for latency, `/points` for member points and `/engagelb` for the leaderboard.
+Chat messages are still moderated and tracked, but never run commands.
+
+- `/alpha`: provide a link, description or image in a configured alpha channel.
+- `/meme`: provide a contract, optionally a link, description and image. The
+  address appears in the alert, not a user message. Bots that ignore bot posts
+  may need a member to share the address separately.
+- `/addpingrole`: select a role and emoji, optionally add a description.
+- `/batchrole`: select a role, then paste user IDs or attach a text file.
+- `/claim_roles_panel`, `/verification_panel`, `/crypto_payment_panel`: Manage Server.
+
 ## TwittrAPI setup
 
 1. In https://app.twittrapi.com/ open Monitors, select the free Standard plan,
@@ -27,7 +41,7 @@ bot instance and persistent DATA_DIR storage. Never put API keys in Git or Disco
    mismatch means the received body did not verify with the configured secret.
    Never share the secret. No matching request log means check delivery history
    and routing before changing credentials.
-5. Check `!velcor3 x_session_health` as a server manager. Verify a new post
+5. Check `/x_session_health` as a server manager. Verify a new post
    reaches the channel once with both engagement buttons. POSTED includes
    delay_seconds. An empty event feed alone does not prove an active monitor.
    Remove old proxy/cookie secrets only after verification and only if unused.

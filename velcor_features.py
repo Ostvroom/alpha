@@ -1,6 +1,6 @@
 """
 VelcorFeatures — Discord.py cog ported from Velcor3 invite_blocker.py.
-Loaded into the existing BlockBrainBot so all commands share the same prefix.
+Community commands use the shared Discord slash command tree.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from pathlib import Path
 import config
 from app_paths import DATA_DIR, BASE_DIR, ensure_dirs
 from runtime_log import event
+from community_slash import community_command
 
 # ── Ensure data directory exists ────────────────────────────────────────────
 ensure_dirs()
@@ -721,30 +722,6 @@ def parse_addpingrole_lines(content: str, guild: discord.Guild) -> list:
     return rows
 
 
-def _pingrole_description_from_message(content: str, role: discord.Role, emoji: str) -> str:
-    """Description for a single addpingrole (one line only — avoids swallowing pasted batches)."""
-    for row in parse_addpingrole_lines(content, role.guild):
-        if row["role_id"] == role.id:
-            return row["description"]
-    text = (content or "").strip()
-    if "\n" in text and text.lower().count("addpingrole") > 1:
-        for line in text.splitlines():
-            if role.mention in line or f"<@&{role.id}>" in line:
-                sub = parse_addpingrole_lines(line, role.guild)
-                if sub:
-                    return sub[0]["description"]
-    text = re.sub(r"(?i)^\s*!?\s*velcor3\s+addpingrole\s*", "", text).strip()
-    for needle in (role.mention, f"<@&{role.id}>"):
-        if needle in text:
-            text = text.replace(needle, " ", 1)
-    emoji_s = (emoji or "").strip()
-    if emoji_s and emoji_s in text:
-        text = text.replace(emoji_s, " ", 1)
-    if "addpingrole" in text.lower():
-        text = text.split("addpingrole")[0]
-    return " ".join(text.split()).strip()
-
-
 def save_ping_role(guild_id: int, role_id: int, label: str, emoji: str, description: str) -> None:
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1047,7 +1024,7 @@ class ClaimRolesSelect(discord.ui.Select):
                 )
                 await reply(
                     "This panel is outdated and its roles are no longer configured. "
-                    "Please ask staff to run `!velcor3 post_claim_roles` to post a fresh panel."
+                    "Please ask staff to run `/claim_roles_panel` to post a fresh panel."
                 )
                 return
 
@@ -1225,8 +1202,8 @@ def build_claim_roles_embed(
         description = (
             "No claim roles are configured for this server yet.\n\n"
             "**Staff setup**\n"
-            "• `!velcor3 addpingrole @Role emoji description here` — add a reaction role\n"
-            "• `!velcor3 post_claim_roles` — post this panel again"
+            "• `/addpingrole @Role emoji description here` — add a reaction role\n"
+            "• `/claim_roles_panel` — post this panel again"
         )
         embed = discord.Embed(title=title, description=description)
         apply_claim_roles_branding(embed)
@@ -1678,19 +1655,20 @@ class VelcorFeatures(commands.Cog):
 
     # ── Commands ───────────────────────────────────────────────────────────
 
-    @commands.command(name="vping", help="Test Velcor3 features responsiveness")
+    @community_command(name="ping", description="Check Velcor3 latency")
+    async def ping(self, ctx):
+        await ctx.send(f"🏓 Velcor3 Pong! Latency: {round(self.bot.latency * 1000)}ms")
+
+    @community_command(name="vping", description="Test Velcor3 features responsiveness")
     async def vping(self, ctx):
         await ctx.send(f"🏓 Velcor3 Pong! Latency: {round(self.bot.latency * 1000)}ms")
 
-    @commands.command(
-        name="testwallets",
-        help="Post the latest NFT tx for tracked wallets as a test. Usage: !velcor3 testwallets [count]",
-    )
-    @commands.has_permissions(administrator=True)
+    @community_command(name="testwallets", description="Test the tracked wallet feed", administrator=True)
     async def testwallets(self, ctx, count: int = 0):
         """Fetch each tracked wallet's most recent NFT transfer and post the real
         alert embed in THIS channel. Bypasses the live 'only new tx' filter so you
         can confirm the wallet tracker formatting / sending works end-to-end."""
+        await ctx.defer()
         import aiohttp
         import wallet_database
         from trackers import eth_tracker
@@ -1807,8 +1785,7 @@ class VelcorFeatures(commands.Cog):
             )
         )
 
-    @commands.command(name="test_welcome", help="Manually trigger welcome + auto-role for a user (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="test_welcome", description="Manually trigger welcome + auto-role for a user", administrator=True)
     async def test_welcome(self, ctx, member: discord.Member = None):
         if member is None:
             member = ctx.author
@@ -1817,8 +1794,7 @@ class VelcorFeatures(commands.Cog):
         await self.on_member_join(member)
         await ctx.send("✅ Test complete. Check bot logs for details.")
 
-    @commands.command(name="setup", help="Protect current channel from links (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="setup", description="Protect current channel from links", administrator=True)
     async def setup_protection(self, ctx):
         guild_id = ctx.guild.id
         if guild_id not in self.guild_settings:
@@ -1854,8 +1830,7 @@ class VelcorFeatures(commands.Cog):
         else:
             await ctx.send("⚠️ This channel is already protected!")
 
-    @commands.command(name="remove_protection", help="Remove link protection from current channel (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="remove_protection", description="Remove link protection from current channel", administrator=True)
     async def remove_protection(self, ctx):
         guild_id = ctx.guild.id
         if guild_id in self.guild_settings and ctx.channel.id in self.guild_settings[guild_id]["protected_channels"]:
@@ -1865,8 +1840,7 @@ class VelcorFeatures(commands.Cog):
         else:
             await ctx.send("⚠️ This channel is not protected.")
 
-    @commands.command(name="whitelist_domain", help="Add a domain to whitelist (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="whitelist_domain", description="Add a domain to whitelist", administrator=True)
     async def whitelist_domain(self, ctx, domain: str):
         domain = domain.lower().strip()
         if domain.startswith("http://") or domain.startswith("https://"):
@@ -1876,15 +1850,13 @@ class VelcorFeatures(commands.Cog):
         db_add_whitelisted_domain(domain)
         await ctx.send(f"✅ `**{domain}**` added to whitelist.")
 
-    @commands.command(name="unwhitelist_domain", help="Remove a domain from whitelist (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="unwhitelist_domain", description="Remove a domain from whitelist", administrator=True)
     async def unwhitelist_domain(self, ctx, domain: str):
         domain = domain.lower().strip()
         db_remove_whitelisted_domain(domain)
         await ctx.send(f"✅ `**{domain}**` removed from whitelist.")
 
-    @commands.command(name="settings", help="Show current protection settings (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="settings", description="Show current protection settings", administrator=True)
     async def show_settings(self, ctx):
         guild_id = ctx.guild.id
         settings = self.guild_settings.get(guild_id, {
@@ -1913,8 +1885,7 @@ class VelcorFeatures(commands.Cog):
         embed.add_field(name="Whitelisted Invites", value="\n".join(invites) if invites else "None", inline=False)
         await ctx.send(embed=embed)
 
-    @commands.command(name="toggle_all", help="Toggle deletion of ALL links (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="toggle_all", description="Toggle deletion of ALL links", administrator=True)
     async def toggle_all(self, ctx):
         guild_id = ctx.guild.id
         if guild_id not in self.guild_settings:
@@ -1933,8 +1904,7 @@ class VelcorFeatures(commands.Cog):
         status = "🟢 ON" if self.guild_settings[guild_id]["delete_all_links"] else "🔴 OFF"
         await ctx.send(f"Delete ALL links is now **{status}**")
 
-    @commands.command(name="toggle_gifs", help="Toggle allowing GIFs in protected channels (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="toggle_gifs", description="Toggle allowing GIFs in protected channels", administrator=True)
     async def toggle_gifs(self, ctx):
         guild_id = ctx.guild.id
         if guild_id not in self.guild_settings:
@@ -1957,7 +1927,7 @@ class VelcorFeatures(commands.Cog):
             f"(Tenor, Giphy, Discord GIF picker, `.gif` uploads)."
         )
 
-    @commands.command(name="test_link", help="Test if a link would be blocked")
+    @community_command(name="test_link", description="Test if a link would be blocked")
     async def test_link(self, ctx, *, link: str):
         link_lower = link.lower()
         if is_gif_url(link_lower):
@@ -1985,7 +1955,7 @@ class VelcorFeatures(commands.Cog):
             return
         await ctx.send("ℹ️ No link detected in the provided text.")
 
-    @commands.command(name="list_domains", help="List all whitelisted domains")
+    @community_command(name="list_domains", description="List all whitelisted domains")
     async def list_domains(self, ctx):
         domains = get_whitelisted_domains()
         if domains:
@@ -1993,9 +1963,9 @@ class VelcorFeatures(commands.Cog):
         else:
             await ctx.send("📋 No whitelisted domains.")
 
-    @commands.command(name="scan", help="Scan last N messages for links (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="scan", description="Scan last N messages for links", administrator=True)
     async def scan(self, ctx, limit: int = 10):
+        await ctx.defer()
         if limit > 100:
             limit = 100
         deleted = 0
@@ -2012,53 +1982,69 @@ class VelcorFeatures(commands.Cog):
         await ctx.send(f"✅ Scanned {limit} messages — deleted **{deleted}** containing links.")
 
 
-    @commands.command(name="velcor", help="Show all Velcor3 feature commands")
+    @community_command(name="help", description="Browse Velcor3 slash commands")
+    async def show_help(self, ctx):
+        await self._help(ctx)
+
+    @community_command(name="velcor", description="Show all Velcor3 feature commands")
     async def velcor_help(self, ctx):
+        await self._help(ctx)
+
+    async def _help(self, ctx):
         embed = discord.Embed(
             title="🛡️ Velcor3 Features — Help",
             description="Community & moderation commands",
             color=discord.Color.blue(),
         )
+        embed.add_field(name="Community", inline=False, value=(
+            "`/ping` · `/points` · `/engagelb` · `/engageweek` · `/engagestats` · `/invites`\n"
+            "`/alpha` · `/meme` · `/alphascore` · `/memescore` · `/alphaleaderboard` · `/memeleaderboard`"
+        ))
+        if ctx.author.guild_permissions.manage_guild:
+            embed.add_field(name="Manage Server", inline=False, value=(
+                "`/x_session_health` · `/engageconfig` · `/claim_roles_panel` · `/verification_panel` · `/crypto_payment_panel`"
+            ))
+        if not ctx.author.guild_permissions.administrator:
+            await ctx.send(embed=embed, ephemeral=True)
+            return
         general = [
-            "`!velcor3 setup` — Protect current channel",
-            "`!velcor3 remove_protection` — Remove protection",
-            "`!velcor3 settings` — Show settings",
-            "`!velcor3 toggle_all` — Toggle all-link deletion",
-            "`!velcor3 toggle_gifs` — Allow/block GIFs in protected channels",
-            "`!velcor3 whitelist_domain <domain>` — Add whitelist",
-            "`!velcor3 list_domains` — List whitelist",
-            "`!velcor3 test_link <link>` — Test link blocker",
-            "`!velcor3 scan [limit]` — Scan recent messages",
-            "`!velcor3 vping` — Check latency",
+            "`/setup` — Protect current channel",
+            "`/remove_protection` — Remove protection",
+            "`/settings` — Show settings",
+            "`/toggle_all` — Toggle all-link deletion",
+            "`/toggle_gifs` — Allow/block GIFs in protected channels",
+            "`/whitelist_domain <domain>` — Add whitelist",
+            "`/list_domains` — List whitelist",
+            "`/test_link <link>` — Test link blocker",
+            "`/scan [limit]` — Scan recent messages",
+            "`/vping` — Check latency",
         ]
         stats = [
-            "`!velcor3 scan_history [days] [mode]` — Scan history",
-            "`!velcor3 scan_status` — Check database status",
-            "`!velcor3 userstats [@user]` — User stats",
-            "`!velcor3 inactive [days]` — List inactive users",
-            "`!velcor3 serverstats` — Server stats",
-            "`!velcor3 purge_list [days] export` — Purge list",
-            "`!velcor3 top_active [limit]` — Top active users",
-            "`!velcor3 allusers [page]` — All users",
-            "`!velcor3 users_by_status [status]` — Users by status",
+            "`/scan_history [days] [mode]` — Scan history",
+            "`/scan_status` — Check database status",
+            "`/userstats [@user]` — User stats",
+            "`/inactive [days]` — List inactive users",
+            "`/serverstats` — Server stats",
+            "`/purge_list [days] export` — Purge list",
+            "`/top_active [limit]` — Top active users",
+            "`/allusers [page]` — All users",
+            "`/users_by_status [status]` — Users by status",
         ]
         roles = [
-            "`!velcor3 batchrole @Role <ids>` — Batch assign role",
-            "`!velcor3 role_roleless @Role` — Assign to roleless",
-            "`!velcor3 addpingrole @Role emoji for WL raffle/giveaways` — Add claim-role reaction",
-            "`!velcor3 setpingroledesc @Role description:...` — Update role line text",
-            "`!velcor3 removepingrole @Role` — Remove claim-role reaction",
-            "`!velcor3 pingroles` — Post claim-roles dropdown panel (here)",
-            "`!velcor3 post_claim_roles` — Post claim-roles dropdown panel (Manage Server)",
+            "`/batchrole @Role <ids>` — Batch assign role",
+            "`/role_roleless @Role` — Assign to roleless",
+            "`/addpingrole @Role emoji for WL raffle/giveaways` — Add claim-role reaction",
+            "`/setpingroledesc @Role description:...` — Update role line text",
+            "`/removepingrole @Role` — Remove claim-role reaction",
+            "`/pingroles` — Post claim-roles dropdown panel (here)",
+            "`/claim_roles_panel` — Post claim-roles dropdown panel (Manage Server)",
         ]
         embed.add_field(name="🛡️ General", value="\n".join(general), inline=False)
         embed.add_field(name="📈 Stats", value="\n".join(stats), inline=False)
         embed.add_field(name="🎭 Roles", value="\n".join(roles), inline=False)
-        embed.set_footer(text="Admin permissions required for most commands")
-        await ctx.send(embed=embed)
+        await ctx.send(embed=embed, ephemeral=True)
 
-    @commands.command(name="scan_history", help="Scan channel history. Usage: !velcor3 scan_history [days] [mode: normal/repair]")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="scan_history", description="Scan channel history", administrator=True)
     async def scan_history(self, ctx, days: int = None, mode: str = "normal"):
         guild = ctx.guild
         guild_id = guild.id
@@ -2100,8 +2086,7 @@ class VelcorFeatures(commands.Cog):
         finally:
             self.scan_in_progress[guild_id] = False
 
-    @commands.command(name="scan_status", help="Check scan status for this server (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="scan_status", description="Check scan status for this server", administrator=True)
     async def scan_status(self, ctx):
         status = get_scan_status(ctx.guild.id)
         if not status:
@@ -2121,9 +2106,9 @@ class VelcorFeatures(commands.Cog):
         embed.set_footer(text=f"Total messages scanned: {total}")
         await ctx.send(embed=embed)
 
-    @commands.command(name="userstats", help="Show stats for a specific user (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="userstats", description="Show stats for a specific user", administrator=True)
     async def userstats(self, ctx, member: discord.Member = None):
+        await ctx.defer()
         if member is None:
             member = ctx.author
         guild_id = ctx.guild.id
@@ -2204,22 +2189,20 @@ class VelcorFeatures(commands.Cog):
         else:
             await ctx.send(embed=embed)
 
-    @commands.command(name="batchrole", help="Assign a role to a batch of users (Admin only). Attach a file or list IDs.")
-    @commands.has_permissions(administrator=True)
-    async def batchrole(self, ctx, role: discord.Role, *, user_ids: str = None):
+    @community_command(name="batchrole", description="Assign a role to a batch of users. Attach a file or list IDs.", administrator=True)
+    async def batchrole(self, ctx, role: discord.Role, user_ids: str = None, file: discord.Attachment = None):
+        await ctx.defer()
         ids = []
-        if ctx.message.attachments:
-            for att in ctx.message.attachments:
-                if att.filename.endswith(".txt"):
-                    try:
-                        content = await att.read()
-                        for line in content.decode("utf-8").splitlines():
-                            line = line.strip()
-                            if line.isdigit():
-                                ids.append(int(line))
-                    except Exception as e:
-                        await ctx.send(f"⚠️ Error reading attachment: {e}")
-                        return
+        if file:
+            if not file.filename.lower().endswith(".txt"):
+                await ctx.send("Please upload a .txt file of user IDs.")
+                return
+            try:
+                content = (await file.read()).decode("utf-8-sig")
+                ids.extend(int(line) for line in content.splitlines() if line.strip().isdecimal())
+            except (UnicodeError, ValueError, discord.HTTPException):
+                await ctx.send("Could not read this file. Use one numeric user ID per line.")
+                return
         if user_ids:
             for part in user_ids.replace(",", " ").split():
                 p = part.strip()
@@ -2243,9 +2226,9 @@ class VelcorFeatures(commands.Cog):
                 failed += 1
         await ctx.send(f"✅ Assigned **{role.name}** to **{success}** users. Failed: **{failed}**.")
 
-    @commands.command(name="role_roleless", help="Assign a role to ALL users with NO roles (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="role_roleless", description="Assign a role to ALL users with NO roles", administrator=True)
     async def role_roleless(self, ctx, role: discord.Role):
+        await ctx.defer()
         count = 0
         for member in ctx.guild.members:
             if not member.bot and len(member.roles) == 1:
@@ -2256,8 +2239,7 @@ class VelcorFeatures(commands.Cog):
                     pass
         await ctx.send(f"✅ Assigned **{role.name}** to **{count}** roleless users.")
 
-    @commands.command(name="inactive", help="List inactive users (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="inactive", description="List inactive users", administrator=True)
     async def inactive(self, ctx, days: int = 30):
         if days < 1:
             days = 1
@@ -2305,11 +2287,10 @@ class VelcorFeatures(commands.Cog):
         if len(inactive_users) > 15:
             user_list += f"\n*… and {len(inactive_users) - 15} more*"
         embed.add_field(name="Most Inactive Members", value=user_list, inline=False)
-        embed.set_footer(text=f"Use !velcor3 purge_list {days} for full list")
+        embed.set_footer(text=f"Use /purge_list {days} for full list")
         await ctx.send(embed=embed)
 
-    @commands.command(name="serverstats", help="Show server activity statistics (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="serverstats", description="Show server activity statistics", administrator=True)
     async def serverstats(self, ctx):
         guild = ctx.guild
         guild_id = guild.id
@@ -2366,12 +2347,12 @@ class VelcorFeatures(commands.Cog):
         if inactive_30 + inactive_60 + inactive_90 > 0:
             embed.add_field(
                 name="🧹 Purge Recommendation",
-                value=f"**{inactive_30 + inactive_60 + inactive_90}** users inactive 30+ days\nUse `!velcor3 purge_list 30`",
+                value=f"**{inactive_30 + inactive_60 + inactive_90}** users inactive 30+ days\nUse `/purge_list 30`",
                 inline=False,
             )
         await ctx.send(embed=embed)
 
-    @commands.command(name="invites", help="Show invite stats for a user")
+    @community_command(name="invites", description="Show invite stats for a user")
     async def invites(self, ctx, member: discord.Member = None):
         if member is None:
             member = ctx.author
@@ -2381,8 +2362,7 @@ class VelcorFeatures(commands.Cog):
         embed.add_field(name="Successful", value=str(successful), inline=True)
         await ctx.send(embed=embed)
 
-    @commands.command(name="role_activity", help="Show activity for a specific role")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="role_activity", description="Show activity for a specific role", administrator=True)
     async def role_activity(self, ctx, role: discord.Role):
         guild_id = ctx.guild.id
         all_stats = get_all_user_stats(guild_id)
@@ -2403,9 +2383,9 @@ class VelcorFeatures(commands.Cog):
         embed.add_field(name="Total Messages", value=str(msgs), inline=True)
         await ctx.send(embed=embed)
 
-    @commands.command(name="purge_list", help="Generate a list of inactive users to purge (Admin only)")
-    @commands.has_permissions(administrator=True)
-    async def purge_list(self, ctx, days: int = 30, export: str = None):
+    @community_command(name="purge_list", description="Generate a list of inactive users to purge", administrator=True)
+    async def purge_list(self, ctx, days: int = 30, export: bool = False):
+        await ctx.defer()
         if days < 7:
             await ctx.send("⚠️ Minimum inactivity period is 7 days.")
             return
@@ -2465,16 +2445,15 @@ class VelcorFeatures(commands.Cog):
         embed.set_footer(text="Excludes: Bots, Admins, Mods")
         await ctx.send(embed=embed)
 
-        if export and export.lower() == "export":
+        if export:
             export_text = f"PURGE CANDIDATES — {days}+ DAYS INACTIVE\nGenerated: {now.strftime('%Y-%m-%d %H:%M UTC')}\nServer: {ctx.guild.name}\n{'='*60}\n\n"
             for i, data in enumerate(candidates, 1):
                 m = data["member"]
                 export_text += f"{i}. {m.name} (ID: {m.id})\n   Inactive: {data['days']} days | Messages: {data['messages']} | Joined: {data['joined']}\n\n"
-            file = discord.File(io.StringIO(export_text), filename=f"purge_list_{ctx.guild.id}_{days}days.txt")
+            file = discord.File(io.BytesIO(export_text.encode("utf-8")), filename=f"purge_list_{ctx.guild.id}_{days}days.txt")
             await ctx.send("📄 **Full export:**", file=file)
 
-    @commands.command(name="top_active", help="Show most active users (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="top_active", description="Show most active users", administrator=True)
     async def top_active(self, ctx, limit: int = 10):
         if limit < 1:
             limit = 10
@@ -2492,8 +2471,7 @@ class VelcorFeatures(commands.Cog):
         embed.description = "\n".join(lines) if lines else "No activity data yet."
         await ctx.send(embed=embed)
 
-    @commands.command(name="allusers", help="Show all users in the server (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="allusers", description="Show all users in the server", administrator=True)
     async def allusers(self, ctx, page: int = 1):
         members = [m for m in ctx.guild.members if not m.bot]
         per_page = 20
@@ -2516,11 +2494,10 @@ class VelcorFeatures(commands.Cog):
                 value=f"ID: `{m.id}` | Status: {str(m.status).title()}",
                 inline=True,
             )
-        embed.set_footer(text=f"Use !velcor3 allusers <page>")
+        embed.set_footer(text=f"Use /allusers <page>")
         await ctx.send(embed=embed)
 
-    @commands.command(name="users_by_status", help="Show users filtered by status (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="users_by_status", description="Show users filtered by status", administrator=True)
     async def users_by_status(self, ctx, status: str = "all"):
         status = status.lower()
         mapping = {
@@ -2545,20 +2522,21 @@ class VelcorFeatures(commands.Cog):
 
     # ── Ping Roles ─────────────────────────────────────────────────────────
 
-    @commands.command(name="addpingrole", help="Add claim-role reaction(s). Paste multiple lines at once.")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="addpingrole", description="Add a claim role with its emoji and optional description", administrator=True)
+    @discord.app_commands.describe(batch="Instead of the fields above, paste /addpingrole @Role emoji description lines")
     async def addpingrole(
         self,
         ctx,
         role: discord.Role = None,
         emoji: str = None,
+        description: str = "",
+        batch: str = "",
     ):
-        """
-        One role per line when pasting a batch, e.g.:
-        !velcor3 addpingrole @WL Realm 🎫 for WL raffle/giveaways
-        !velcor3 addpingrole @Alpha Realm 🚀 for alpha plays
-        """
-        parsed = parse_addpingrole_lines(ctx.message.content or "", ctx.guild)
+        parsed = parse_addpingrole_lines(batch, ctx.guild)
+        if batch and (role or emoji or description or not parsed or
+                      len(parsed) != len([line for line in batch.splitlines() if line.strip()])):
+            await ctx.send("Use either role + emoji, or batch with one /addpingrole @Role 🎫 description per line.", ephemeral=True)
+            return
 
         if len(parsed) > 1:
             added: list[str] = []
@@ -2588,7 +2566,7 @@ class VelcorFeatures(commands.Cog):
                     "⚠️ **Skipped** (duplicate emoji — use a different emoji per role):\n"
                     + "\n".join(f"• {s}" for s in skipped)
                 )
-            await ctx.send("\n\n".join(lines) or "Nothing added.")
+            await ctx.send("\n\n".join(lines) or "Nothing added.", allowed_mentions=discord.AllowedMentions.none())
             return
 
         if len(parsed) == 1:
@@ -2599,13 +2577,11 @@ class VelcorFeatures(commands.Cog):
         else:
             if role is None or emoji is None:
                 await ctx.send(
-                    "Usage: `!velcor3 addpingrole @Role 🎫 short description`\n"
+                    "Usage: `/addpingrole @Role 🎫 short description`\n"
                     "Or paste **one command per line** to add several roles at once."
                 )
                 return
-            description = _pingrole_description_from_message(
-                ctx.message.content or "", role, emoji
-            )
+            description = description.strip()
 
         dup = emoji_already_used(ctx.guild.id, emoji, ctx.guild)
         if dup:
@@ -2616,14 +2592,13 @@ class VelcorFeatures(commands.Cog):
             return
         save_ping_role(ctx.guild.id, role.id, role.name.strip(), emoji, description)
         preview = f"• {role.mention} — {description}" if description else f"• {role.mention}"
-        await ctx.send(f"✅ Added reaction role\n{preview}")
+        await ctx.send(f"✅ Added reaction role\n{preview}", allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.command(name="listpingroles", help="List configured claim-role reactions (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="listpingroles", description="List configured claim-role reactions", administrator=True)
     async def listpingroles(self, ctx):
         roles = load_ping_roles(ctx.guild.id)
         if not roles:
-            await ctx.send("No claim roles configured. Use `!velcor3 addpingrole`.")
+            await ctx.send("No claim roles configured. Use `/addpingrole`.")
             return
         lines = []
         for row in roles:
@@ -2634,8 +2609,7 @@ class VelcorFeatures(commands.Cog):
             lines.append(f"{em} {mention} — `{row['emoji']}` — {desc}")
         await ctx.send("**Claim roles:**\n" + "\n".join(lines))
 
-    @commands.command(name="setpingroledesc", help="Update a claim-role line description (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="setpingroledesc", description="Update a claim-role line description", administrator=True)
     async def setpingroledesc(self, ctx, role: discord.Role, *, description: str):
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -2651,8 +2625,7 @@ class VelcorFeatures(commands.Cog):
         conn.close()
         await ctx.send(f"✅ Updated {role.mention} — {description.strip()}")
 
-    @commands.command(name="removepingrole", help="Remove a claim-role reaction (Admin only)")
-    @commands.has_permissions(administrator=True)
+    @community_command(name="removepingrole", description="Remove a claim-role reaction", administrator=True)
     async def removepingrole(self, ctx, role: discord.Role):
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -2661,16 +2634,18 @@ class VelcorFeatures(commands.Cog):
         conn.close()
         await ctx.send(f"✅ Removed ping role for {role.mention}")
 
-    @commands.command(name="pingroles", help="Post the claim-roles reaction panel in this channel")
+    @community_command(name="pingroles", description="Post the claim-roles dropdown in this channel", manage_guild=True)
     async def pingroles(self, ctx):
+        await ctx.defer(ephemeral=True)
         await send_claim_roles_panel(ctx.channel, guild_id=ctx.guild.id, bot=ctx.bot)
+        await ctx.send("Claim roles panel posted.", ephemeral=True)
 
     # ── DM Sender (owner-only) ─────────────────────────────────────────────
 
-    @commands.command(name="mass_dm", help="Send DMs to all users with a role (Bot owner only)")
+    @community_command(name="mass_dm", description="Send DMs to all users with a role (Bot owner only)")
     async def mass_dm(self, ctx, role: discord.Role, *, message: str):
         if ctx.author.id not in getattr(config, "BOT_OWNER_IDS", []):
-            await ctx.send("⛔ Bot owner only.")
+            await ctx.send("⛔ Bot owner only.", ephemeral=True)
             return
         target_members = [m for m in role.members if not m.bot]
         if not target_members:
@@ -2683,7 +2658,7 @@ class VelcorFeatures(commands.Cog):
         await confirm.add_reaction("❌")
 
         def check(reaction, user):
-            return user == ctx.author and str(reaction.emoji) in ("✅", "❌")
+            return user == ctx.author and reaction.message.id == confirm.id and str(reaction.emoji) in ("✅", "❌")
 
         try:
             reaction, _ = await self.bot.wait_for("reaction_add", timeout=60.0, check=check)

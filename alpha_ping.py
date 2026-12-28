@@ -15,6 +15,7 @@ import discord
 from discord.ext import commands
 
 from app_paths import DATA_DIR
+from community_slash import community_command
 from brand_assets import brand_logo_embed_icon
 from trackers.daily_mints_client import twitter_handle_from_url
 
@@ -55,13 +56,6 @@ MEME_TARGET_ROLE_ID = int(os.getenv("MEME_TARGET_ROLE_ID", "0"))
 SCORE_COOK = int(os.getenv("ALPHA_SCORE_COOK", os.getenv("ALPHA_SCORE_GOOD", "1")))
 SCORE_SKIP = int(os.getenv("ALPHA_SCORE_SKIP", os.getenv("ALPHA_SCORE_NOT", "-1")))
 DB_PATH = DATA_DIR / "user_stats.db"
-
-# Rick (or any other CA-scanning bot) needs to see the CA in a normal chat
-# message to react to it. Set RICK_BOT_ID to that bot's Discord user id for a
-# precise match; leave at 0 to fall back to "any bot message in the channel
-# that mentions this CA" (less precise, but works with zero configuration).
-RICK_BOT_ID = int(os.getenv("RICK_BOT_ID", "0") or 0)
-RICK_WAIT_TIMEOUT_SEC = max(10, min(180, int(os.getenv("RICK_WAIT_TIMEOUT_SEC", "45") or "45")))
 
 # Per-alert-type presentation. Both kinds share one voting/scoring engine
 # (same DB tables, `kind` column) but keep separate leaderboards/scores.
@@ -619,74 +613,6 @@ class AlertVoteView(discord.ui.View):
         )
 
 
-def _parse_link_and_text(args: Optional[str]) -> Tuple[str, str]:
-    """The link can appear before or after the alert text."""
-    parts = (args or "").split()
-    link_index = next(
-        (index for index, part in enumerate(parts)
-         if _URL_RE.fullmatch(part.strip("<>"))),
-        None,
-    )
-    link = parts[link_index].strip("<>") if link_index is not None else ""
-    text = " ".join(
-        part for index, part in enumerate(parts) if index != link_index
-    ).strip()
-    return link, text
-
-
-def _parse_meme_args(args: Optional[str]) -> Tuple[str, str, str]:
-    """Extract an optional contract address AND an optional URL from the free
-    text (either can appear anywhere); whatever's left is the description."""
-    parts = (args or "").split()
-    ca_index = None
-    ca = ""
-    for index, part in enumerate(parts):
-        candidate = part.strip("<>")
-        match = _EVM_CA_RE.search(candidate)
-        if match or _SOLANA_CA_RE.fullmatch(candidate):
-            ca_index = index
-            ca = match.group(0) if match else candidate
-            break
-    remaining = [part for index, part in enumerate(parts) if index != ca_index]
-    link_index = None
-    link = ""
-    for index, part in enumerate(remaining):
-        if _URL_RE.fullmatch(part.strip("<>")):
-            link_index = index
-            link = part.strip("<>")
-            break
-    text = " ".join(
-        part for index, part in enumerate(remaining) if index != link_index
-    ).strip()
-    return ca, link, text
-
-
-def _rick_reply_check(channel_id: int, contract_address: str):
-    """Build a discord.py `wait_for` check that matches Rick's (or a
-    fallback bot's) reply for this specific CA in this channel."""
-    ca_lower = contract_address.lower()
-
-    def check(message: discord.Message) -> bool:
-        if message.channel.id != channel_id or not message.author.bot:
-            return False
-        if RICK_BOT_ID:
-            return message.author.id == RICK_BOT_ID
-        # No specific bot configured — fall back to "any bot message that
-        # mentions this CA" (content, or anywhere in an embed).
-        haystack = [message.content or ""]
-        for embed in message.embeds:
-            haystack.append(embed.title or "")
-            haystack.append(embed.description or "")
-            if embed.footer and embed.footer.text:
-                haystack.append(embed.footer.text)
-            for field in embed.fields:
-                haystack.append(field.name or "")
-                haystack.append(field.value or "")
-        return ca_lower in " ".join(haystack).lower()
-
-    return check
-
-
 class MarketAlertsCog(commands.Cog, name="MarketAlerts"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -695,67 +621,58 @@ class MarketAlertsCog(commands.Cog, name="MarketAlerts"):
 
     async def _post_alert(self, ctx: commands.Context, kind: str,
                           channel_ids: Sequence[int], role_id: int,
-                          args: Optional[str], usage_name: str) -> None:
+                          link: str, text: str, image: Optional[discord.Attachment],
+                          contract_address: Optional[str] = None) -> None:
         if not ctx.guild:
             return
         allowed_channel_ids = {int(cid) for cid in channel_ids if int(cid) > 0}
         if ctx.channel.id not in allowed_channel_ids:
-            await ctx.send(f"Use this command in a configured {usage_name} channel.", delete_after=8)
+            await ctx.send(f"Use this command in a configured {kind} channel.", ephemeral=True)
             return
 
-        contract_address = None
+        link = link.strip().strip("<>")
+        if link and (not _URL_RE.fullmatch(link) or len(link) > 512):
+            await ctx.send("Please enter a valid http or https link.", ephemeral=True)
+            return
+        if image and not (image.content_type or "").startswith("image/"):
+            await ctx.send("Please attach an image.", ephemeral=True)
+            return
         if kind == "meme":
-            contract_address, link, text = _parse_meme_args(args)
-            if not contract_address:
-                await ctx.send(
-                    "Usage: `!velcor3 meme <contract-address> [link] [description]`",
-                    delete_after=10,
-                )
+            contract_address = (contract_address or "").strip()
+            if not (_EVM_CA_RE.fullmatch(contract_address) or _SOLANA_CA_RE.fullmatch(contract_address)):
+                await ctx.send("Enter an Ethereum or Solana contract address.", ephemeral=True)
                 return
-        else:
-            # Link and text are both optional — post whatever's given.
-            link, text = _parse_link_and_text(args)
+        elif not (link or text.strip() or image):
+            await ctx.send("Include a link, description, or image for the alert.", ephemeral=True)
+            return
 
         target_role = ctx.guild.get_role(role_id) if role_id else None
         if role_id and target_role is None:
-            await ctx.send("The alert role is not configured.", delete_after=8)
+            await ctx.send("The alert role is not configured.", ephemeral=True)
             return
 
+        await ctx.defer()
         score, _ = get_poster_score(ctx.guild.id, ctx.author.id, kind)
         thumbnail_url = None if kind == "meme" else await resolve_project_pfp(link)
-        image_url = next(
-            (a.url for a in ctx.message.attachments
-             if (a.content_type or "").startswith("image/")),
-            None,
-        )
+        image_url = image.url if image else None
         embed = build_alert_embed(
             kind, ctx.author, link, text, score,
             thumbnail_url=thumbnail_url, image_url=image_url,
             contract_address=contract_address,
         )
 
-        # For meme calls with a CA, keep the member's raw command message
-        # alive so Rick (or another CA-scanning bot) can see it and reply —
-        # then delete it once that happens (or after a bounded wait), so the
-        # channel ends up with just Rick's info + our embed.
-        wait_for_rick = bool(kind == "meme" and contract_address)
-        if not wait_for_rick:
-            try:
-                await ctx.message.delete()
-            except (discord.Forbidden, discord.NotFound):
-                pass
-
-        # The CA already lives inside the embed's "Contract Address" field
-        # (and, until cleanup, in the member's original raw message that
-        # Rick reacts to) — no need to repeat it as plain text above the embed.
-        message_content = target_role.mention if target_role else None
+        # Slash options are private to Discord and the bot: include the address
+        # in the actual alert for readers and contract-aware integrations.
+        message_content = "\n".join(filter(None, (
+            target_role.mention if target_role else None, contract_address
+        ))) or None
         try:
             posted = await ctx.send(
                 message_content,
                 embed=embed,
                 view=AlertVoteView(cook_votes=0, skip_votes=0, link=link or None),
                 allowed_mentions=discord.AllowedMentions(
-                    everyone=False, users=False, roles=True, replied_user=False
+                    everyone=False, users=False, roles=[target_role] if target_role else False, replied_user=False
                 ),
             )
             save_alpha_post(
@@ -776,42 +693,17 @@ class MarketAlertsCog(commands.Cog, name="MarketAlerts"):
         except Exception as e:
             logger.warning("[AlphaPing] engagement call award failed: %s", e)
 
-        if wait_for_rick:
-            asyncio.create_task(
-                self._wait_for_rick_then_cleanup(ctx.message, ctx.channel.id, contract_address)
-            )
-
-    async def _wait_for_rick_then_cleanup(self, message: discord.Message,
-                                          channel_id: int, contract_address: str) -> None:
-        """Wait (bounded) for Rick's token-info reply for this CA, then
-        delete the member's raw alert message. Always cleans up eventually
-        even if Rick never replies, so raw command text doesn't pile up."""
-        try:
-            await self.bot.wait_for(
-                "message",
-                check=_rick_reply_check(channel_id, contract_address),
-                timeout=RICK_WAIT_TIMEOUT_SEC,
-            )
-        except asyncio.TimeoutError:
-            pass
-        except Exception:
-            logger.exception("[AlphaPing] Error waiting for Rick reply")
-        try:
-            await message.delete()
-        except (discord.Forbidden, discord.NotFound):
-            pass
-
-    @commands.command(name="alpha")
-    async def alpha(self, ctx: commands.Context,
-                    *, args: Optional[str] = None) -> None:
+    @community_command(name="alpha", description="Post an alpha call with a link, description or image")
+    async def alpha(self, ctx: commands.Context, link: str = "", description: str = "",
+                    image: Optional[discord.Attachment] = None) -> None:
         await self._post_alert(ctx, "alpha", ALPHA_CHANNEL_IDS, ALPHA_TARGET_ROLE_ID,
-                               args, "alpha")
+                               link, description, image)
 
-    @commands.command(name="meme")
-    async def meme(self, ctx: commands.Context,
-                   *, args: Optional[str] = None) -> None:
+    @community_command(name="meme", description="Post a meme call with a contract address and optional details")
+    async def meme(self, ctx: commands.Context, contract: str, link: str = "",
+                   description: str = "", image: Optional[discord.Attachment] = None) -> None:
         await self._post_alert(ctx, "meme", MEME_CHANNEL_IDS, MEME_TARGET_ROLE_ID,
-                               args, "meme")
+                               link, description, image, contract)
 
     async def _send_caller_profile(self, ctx: commands.Context, kind: str,
                                    member: Optional[discord.Member]) -> None:
@@ -880,14 +772,14 @@ class MarketAlertsCog(commands.Cog, name="MarketAlerts"):
         )
         await ctx.send(embed=embed)
 
-    @commands.command(name="alphascore")
+    @community_command(name="alphascore", description="Show alpha caller stats for yourself or another member")
     async def alpha_score(
         self, ctx: commands.Context,
         member: Optional[discord.Member] = None,
     ) -> None:
         await self._send_caller_profile(ctx, "alpha", member)
 
-    @commands.command(name="memescore")
+    @community_command(name="memescore", description="Show meme caller stats for yourself or another member")
     async def meme_score(
         self, ctx: commands.Context,
         member: Optional[discord.Member] = None,
@@ -929,11 +821,11 @@ class MarketAlertsCog(commands.Cog, name="MarketAlerts"):
         embed.set_footer(text=f"Cook {SCORE_COOK:+d} · Skip {SCORE_SKIP:+d} · Top {limit}")
         await ctx.send(embed=embed)
 
-    @commands.command(name="alphaleaderboard", aliases=["alphalb"])
+    @community_command(name="alphaleaderboard", description="Show alpha caller rankings")
     async def alpha_leaderboard(self, ctx: commands.Context, limit: int = 10) -> None:
         await self._send_leaderboard(ctx, "alpha", limit)
 
-    @commands.command(name="memeleaderboard", aliases=["memelb"])
+    @community_command(name="memeleaderboard", description="Show meme caller rankings")
     async def meme_leaderboard(self, ctx: commands.Context, limit: int = 10) -> None:
         await self._send_leaderboard(ctx, "meme", limit)
 

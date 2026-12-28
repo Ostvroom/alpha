@@ -14,6 +14,7 @@ import discord
 from discord.ext import commands
 
 import engagement
+from community_slash import community_command
 from brand_assets import brand_logo_embed_icon
 
 logger = logging.getLogger(__name__)
@@ -53,9 +54,9 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         self.bot = bot
 
     # ---------------------------------------------------------------- leaderboard
-    @commands.command(name="engagelb", aliases=["engageleaderboard", "pointslb"])
+    @community_command(name="engagelb", description="Show the all-time engagement leaderboard")
     async def engage_leaderboard(self, ctx: commands.Context, limit: int = 10) -> None:
-        """Top engagement earners. `!velcor3 engagelb [limit]`"""
+        """Top engagement earners. `/engagelb [limit]`"""
         if not ctx.guild:
             return
         limit = max(1, min(25, int(limit)))
@@ -90,9 +91,9 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------------------------------------------------------- weekly
-    @commands.command(name="engageweek", aliases=["weeklylb"])
+    @community_command(name="engageweek", description="Show the last seven days of engagement scores")
     async def engage_week(self, ctx: commands.Context, limit: int = 10) -> None:
-        """Top earners over the last 7 days. `!velcor3 engageweek [limit]`"""
+        """Top earners over the last 7 days. `/engageweek [limit]`"""
         if not ctx.guild:
             return
         limit = max(1, min(25, int(limit)))
@@ -121,10 +122,16 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------------------------------------------------------- member
-    @commands.command(name="engagescore", aliases=["points", "myscore"])
+    @community_command(name="points", description="Check your points or another member’s engagement")
+    async def points(self, ctx: commands.Context, member: Optional[discord.Member] = None):
+        await self._score(ctx, member)
+
+    @community_command(name="engagescore", description="Show your engagement points or another member’s breakdown")
     async def engage_score(self, ctx: commands.Context,
                            member: Optional[discord.Member] = None) -> None:
-        """A member's engagement breakdown. `!velcor3 points [@member]`"""
+        await self._score(ctx, member)
+
+    async def _score(self, ctx: commands.Context, member: Optional[discord.Member]):
         if not ctx.guild:
             return
         target = member or ctx.author
@@ -181,9 +188,9 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------------------------------------------------------- server
-    @commands.command(name="engagestats", aliases=["activity"])
+    @community_command(name="engagestats", description="Show server activity and engagement totals")
     async def engage_stats(self, ctx: commands.Context, days: int = 7) -> None:
-        """Server-wide activity overview. `!velcor3 engagestats [days]`"""
+        """Server-wide activity overview. `/engagestats [days]`"""
         if not ctx.guild:
             return
         days = max(1, min(90, int(days)))
@@ -252,8 +259,7 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------------------------------------------------------- config check
-    @commands.command(name="engageconfig")
-    @commands.has_permissions(manage_guild=True)
+    @community_command(name="engageconfig", description="Show the engagement rules and reward settings", manage_guild=True)
     async def engage_config(self, ctx: commands.Context) -> None:
         """Show quality-chat reward rules and channel setup (admin only)."""
         if not ctx.guild:
@@ -322,12 +328,6 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         )
         embed.add_field(name="Audit log", value=log_state, inline=False)
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-
-    @engage_config.error
-    async def _engage_config_error(self, ctx: commands.Context, error) -> None:
-        if isinstance(error, commands.MissingPermissions):
-            await ctx.send("You need **Manage Server** to view this.", delete_after=8)
-
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(EngagementCommands(bot))

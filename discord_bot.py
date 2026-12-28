@@ -47,9 +47,6 @@ from server_panels import (
     PanelCommands,
     VerificationView,
     CryptoPaymentView,
-    post_verification_to_channel,
-    post_crypto_to_channel,
-    post_claim_roles_to_channel,
 )
 import guild_license
 from guild_alerts_commands import GuildLicenseCommands
@@ -425,7 +422,7 @@ class BlockBrainBot(commands.Bot):
         except ValueError:
             _max_msgs = 200
         super().__init__(
-            command_prefix="!velcor3 ",
+            command_prefix=(),  # Slash interactions only.
             intents=intents,
             help_command=None,
             chunk_guilds_at_startup=_chunk,
@@ -700,7 +697,7 @@ class BlockBrainBot(commands.Bot):
                     status="skipped",
                     scope="guild",
                     guild_id=guild_id,
-                    reason="bot cannot access this configured guild",
+                    reason="Discord rejected guild command publication",
                     fallback="global commands will still be synced",
                     detail=f"{type(error).__name__}: {error}",
                 )
@@ -715,7 +712,7 @@ class BlockBrainBot(commands.Bot):
                 "COMMAND_SYNC",
                 status="failed",
                 scope="global",
-                reason="Discord rejected command publication; prefix commands remain available",
+                reason="Discord rejected global command publication",
                 detail=f"{type(error).__name__}: {error}",
             )
 
@@ -760,6 +757,9 @@ class BlockBrainBot(commands.Bot):
         await self.add_cog(PanelCommands(self))
         await self.add_cog(GuildLicenseCommands(self))
         await self.add_cog(VelcorFeatures(self))
+        if not config.ENABLE_WALLET_TRACKER_FEATURE:
+            self.remove_command("testwallets")
+            self.tree.remove_command("testwallets")
         from alpha_ping import setup as setup_alpha_ping
         await setup_alpha_ping(self)
         from engagement_commands import setup as setup_engagement_commands
@@ -1272,8 +1272,6 @@ class BlockBrainBot(commands.Bot):
         except Exception as error:
             print(f"[Engagement] message tracking failed: {error}")
         
-        # Process other commands (like !velcor3 ...)
-        await self.process_commands(message)
 
     async def _refresh_invite_cache(self) -> None:
         """Cache invite uses per guild. Requires Manage Guild permission in the server."""
@@ -1590,7 +1588,7 @@ class BlockBrainBot(commands.Bot):
     async def on_command(self, ctx):
         event(
             "DISCORD",
-            "PREFIX_COMMAND",
+            "SLASH_COMMAND",
             status="received",
             command=getattr(getattr(ctx, "command", None), "qualified_name", "unknown"),
             guild_id=getattr(getattr(ctx, "guild", None), "id", "dm"),
@@ -1598,20 +1596,25 @@ class BlockBrainBot(commands.Bot):
         )
 
     async def on_command_error(self, ctx, error):
-        """Global error handler for commands."""
-        if isinstance(error, commands.CommandNotFound):
-            return # Ignore unknown commands
+        """Hybrid commands retain Context checks even though only slash dispatch is enabled."""
+        if not ctx.command or ctx.command.has_error_handler():
+            return
         event(
             "DISCORD",
-            "PREFIX_COMMAND",
+            "SLASH_COMMAND",
             status="failed",
             command=getattr(getattr(ctx, "command", None), "qualified_name", "unknown"),
             error_type=type(error).__name__,
-            detail=error,
         )
-        try:
-            await ctx.send(f"❌ **Bot Error:** {str(error)}")
-        except: pass
+        if isinstance(error, commands.MissingPermissions):
+            message = "You don't have permission to use this command."
+        elif isinstance(error, commands.UserInputError):
+            message = "Check the command options and try again."
+        elif isinstance(getattr(error, "original", None), discord.Forbidden):
+            message = "Discord denied that action. Check my permissions and role position."
+        else:
+            message = "I couldn't complete this command. Please check the bot logs."
+        await ctx.send(message, ephemeral=True)
 
     @tasks.loop(**_brain_scan_loop_kwargs())
     async def monitor_twitter(self):
@@ -3884,69 +3887,8 @@ class BrainCommands(commands.Cog):
         else:
             await ctx.send(embed=embed)
 
-    @commands.command(name="help")
-    async def help_cmd(self, ctx):
-        embed = self.bot._create_premium_embed(f"🧬 {BRAND_NAME} — Command Menu")
-        cmds = {
-            "`!velcor3 trending`": "Show trending projects (24h/7d).",
-            "`!velcor3 stats`": "View global bot metrics.",
-            "`!velcor3 hva_list`": "Display all monitored hunters.",
-            "`!velcor3 add_hva @user`": "Add a new hunter to monitor.",
-            "`!velcor3 remove_hva @user`": "Remove a hunter.",
-            "`!velcor3 first @user`": "Analyze first 1000 followers.",
-            "`!velcor3 ping`": "Test bot responsiveness.",
-            "`!velcor3 post_verification`": "Post verification panel (Manage Server).",
-            "`!velcor3 post_payment`": "Post crypto payment panel (Manage Server).",
-            "`!velcor3 post_claim_roles`": "Post claim-roles (self-assign) panel (Manage Server).",
-            "`/collection`": "One-shot intel card for an NFT contract (supply, HVA, smart wallets).",
-            "`/watch add|remove|list`": "Personal watchlist — DM alerts when a collection moves.",
-            "**Cook score**": "React 🔥 on live mint alerts; community picks can boost to hot channel.",
-            "**Performance recap**": "Daily 24h digest: project follower growth, mint outcomes, wallet summary.",
-            "`/verification_panel`": "Post verification UI (slash).",
-            "`/crypto_payment_panel`": "Post crypto payment UI (slash).",
-            "`/alerts`": "Multi-server: `activate` (license key) → `setup` (create channels) → feeds.",
-            "`/owner_license`": "Bot owner: `issue` / `list` / `revoke` (per-guild keys).",
-            "`!velcor3 daily_mints`": "Scrape daily-mints.com — AI scores, verdict, flags (add `today` or a number 1–10).",
-            "`/daily_mints`": "Post daily-mints.com cards in the current channel (slash).",
-            "`/registered_wallets`": "Admin: list Discord users and registered payment wallet addresses.",
-            "**Token feed**": "Background: low / $100K+ / $1M+ channels — alerts on **new callers** or **meaningful MC/ATH moves**; banner + token icon when available.",
-        }
-        cmd_lines = [f"**{label}:** {value}" for label, value in cmds.items()]
-        parts = _chunk_lines_to_fields(cmd_lines, sep="\n")
-        for i, val in enumerate(parts, 1):
-            name = f"🚀 Commands (part {i})" if len(parts) > 1 else "🚀 Commands"
-            embed.add_field(name=name, value=val, inline=False)
-        await self._send_brand_embed(ctx, embed)
-
-    @commands.command(name="ping")
-    async def ping_cmd(self, ctx, *, args: str = None):
-        """Test bot responsiveness."""
-        if args:  # e.g. !velcor3 ping degen — handled by AlphaPingCog
-            return
-        await ctx.send(f"🏓 **Pong!** Latency: {round(self.bot.latency * 1000)}ms")
-
-    @commands.command(name="post_verification")
-    @commands.has_permissions(manage_guild=True)
-    async def post_verification_cmd(self, ctx):
-        """Post the verification embed + buttons in this channel."""
-        await post_verification_to_channel(ctx.channel)
-        await ctx.send("✅ Verification panel posted.", delete_after=15)
-
-    @commands.command(name="post_payment")
-    @commands.has_permissions(manage_guild=True)
-    async def post_payment_cmd(self, ctx):
-        """Post the crypto payment embed + buttons in this channel."""
-        await post_crypto_to_channel(ctx.channel)
-        await ctx.send("✅ Crypto payment panel posted.", delete_after=15)
-
-    @commands.command(name="post_claim_roles")
-    @commands.has_permissions(manage_guild=True)
-    async def post_claim_roles_cmd(self, ctx):
-        """Post the claim-roles (self-assign) embed + buttons in this channel."""
-        await post_claim_roles_to_channel(ctx.channel)
-        await ctx.send("✅ Claim-roles panel posted.", delete_after=15)
-
-    @commands.command(name="add_hva")
+    @commands.hybrid_command(name="add_hva", description="Add a hunter")
+    @app_commands.guild_only()
     async def add_hva_cmd(self, ctx, handle: str):
         handle = handle.replace("@", "").strip()
         if not database.add_hva(handle):
@@ -3956,13 +3898,15 @@ class BrainCommands(commands.Cog):
             )
         await ctx.send(f"✅ **@{handle}** added to tracking list!")
 
-    @commands.command(name="remove_hva")
+    @commands.hybrid_command(name="remove_hva", description="Remove a hunter")
+    @app_commands.guild_only()
     async def remove_hva_cmd(self, ctx, handle: str):
         handle = handle.replace("@", "").strip()
         database.remove_hva(handle)
         await ctx.send(f"🗑️ **@{handle}** removed from tracking.")
 
-    @commands.command(name="hva_list")
+    @commands.hybrid_command(name="hva_list", description="List tracked hunters")
+    @app_commands.guild_only()
     async def hva_list_cmd(self, ctx):
         hvas = sorted([h[0] for h in database.get_all_hvas()])
         if not hvas: return await ctx.send("📋 Hunter list is empty.")
@@ -3974,9 +3918,10 @@ class BrainCommands(commands.Cog):
             embed.add_field(name=name, value=val, inline=False)
         await self._send_brand_embed(ctx, embed)
 
-    @commands.command(name="trending")
+    @commands.hybrid_command(name="trending", description="Show trending projects")
+    @app_commands.guild_only()
     async def trending_cmd(self, ctx, duration: str = "24h"):
-        """Show trending projects. Usage: !velcor3 trending [24h/7d]"""
+        """Show trending projects. Usage: /trending [24h/7d]"""
         hours = 168 if duration.lower() == "7d" else 24
         results = database.get_trending_projects(hours=hours, limit=10)
         
@@ -4001,7 +3946,8 @@ class BrainCommands(commands.Cog):
             embed.add_field(name=name, value=val, inline=False)
         await self._send_brand_embed(ctx, embed)
 
-    @commands.command(name="hva_health", aliases=["health"])
+    @commands.hybrid_command(name="hva_health", description="Check hunter activity")
+    @app_commands.guild_only()
     async def hva_health_cmd(self, ctx):
         """Show HVA performance and identify inactive hunters with detailed analysis."""
         import database
@@ -4104,7 +4050,7 @@ class BrainCommands(commands.Cog):
 **Inactive**: {len(inactive)}
 
 💡 **Tips**:
-• Use `!velcor3 remove_hva @username` to clean up stale hunters.
+• Use `/remove_hva @username` to clean up stale hunters.
 • Inactive HVAs in "Never Scanned" will be checked eventually.
 • Focus on removing HVAs scanned 3+ times with no results.
         """
@@ -4112,7 +4058,8 @@ class BrainCommands(commands.Cog):
 
         await self._send_brand_embed(ctx, embed)
 
-    @commands.command(name="hvastats", aliases=["hva_stats", "hunters"])
+    @commands.hybrid_command(name="hvastats", description="Show hunter statistics")
+    @app_commands.guild_only()
     async def hva_stats_cmd(self, ctx):
         """Rank hunters by productivity and flag which to cut vs keep.
 
@@ -4164,7 +4111,7 @@ class BrainCommands(commands.Cog):
                 name=f"🪦 Dead weight — cut these ({len(dead)})",
                 value=(
                     f"0 finds after **{cut_threshold}+ scans**:\n{listed}{more}\n\n"
-                    f"→ `!velcor3 remove_hva @handle` and replace with active hunters."
+                    f"→ `/remove_hva @handle` and replace with active hunters."
                 )[:1024],
                 inline=False,
             )
@@ -4188,7 +4135,8 @@ class BrainCommands(commands.Cog):
         embed.set_footer(text=f"Cut threshold: {cut_threshold} scans · ranked by finds")
         await self._send_brand_embed(ctx, embed)
 
-    @commands.command(name="stats")
+    @commands.hybrid_command(name="stats", description="Show project statistics")
+    @app_commands.guild_only()
     async def stats_cmd(self, ctx):
         p, f, h, categories = database.get_db_stats()
         
@@ -4220,7 +4168,8 @@ class BrainCommands(commands.Cog):
         
         await self._send_brand_embed(ctx, embed)
 
-    @commands.command(name="first")
+    @commands.hybrid_command(name="first", description="Analyze the first followers of an account")
+    @app_commands.guild_only()
     async def first_followers_cmd(self, ctx, handle: str):
         handle = handle.replace("@", "")
         await ctx.send(f"🔍 Analyzing first followers for @{handle}...")
@@ -4233,29 +4182,6 @@ class BrainCommands(commands.Cog):
             res = "\n".join([f"{i+1}. @{u.screen_name}" for i, u in enumerate(reversed(fols[:20]))])
             await self._send_brand_embed(ctx, self.bot._create_premium_embed(f"🌱 Early Followers: @{handle}", description=res))
         except Exception as e: await ctx.send(f"❌ Error: {e}")
-
-    @commands.command(name="daily_mints")
-    async def daily_mints_cmd(self, ctx, *, args: str = ""):
-        """Post mints from daily-mints.com. Usage: `!velcor3 daily_mints` | `today` | `5` | `today 5`"""
-        tokens = [t.strip() for t in args.split() if t.strip()]
-        # Default to "today" — pass "all" explicitly to get full listing
-        scope = "all" if any(t.lower() == "all" for t in tokens) else "today"
-        limit = 5
-        for t in tokens:
-            if t.isdigit():
-                limit = max(1, min(25, int(t)))
-                break
-        await ctx.send("⏳ Fetching daily-mints.com …", delete_after=30)
-        # Post in this channel only (not DISCORD_MINTS_CHANNEL_ID — that is for /active_mints)
-        target = ctx.channel
-        n, err = await _run_daily_mints_post(self.bot, target, scope, limit, enrich_x_art=True)
-        if err:
-            await ctx.send(f"❌ {err}")
-            return
-        await ctx.send(
-            f"✅ Posted **{n}** embed(s) to {target.mention} (scope: **{scope}**).",
-            delete_after=60,
-        )
 
 
 class WalletCommands(commands.Cog):
@@ -4533,18 +4459,24 @@ class WalletCommands(commands.Cog):
             await interaction.response.send_message(f"❌ Wallet `{address}` not found in database.")
 
     @app_commands.command(name="x_session_health", description="Show TwittrAPI webhook and recovery status")
+    @app_commands.default_permissions(manage_guild=True)
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.checks.cooldown(1, 10)
     async def x_session_health(self, interaction: Interaction):
         await interaction.response.send_message(twittrapi.health(), ephemeral=True)
 
-    @commands.command(name="x_session_health")
-    @commands.guild_only()
-    @commands.has_permissions(manage_guild=True)
-    @commands.cooldown(1, 10, commands.BucketType.user)
-    async def x_session_health_prefix(self, ctx: commands.Context):
-        await ctx.reply(twittrapi.health(), mention_author=False)
+    @x_session_health.error
+    async def x_session_health_error(self, interaction: Interaction, error: app_commands.AppCommandError):
+        if isinstance(error, app_commands.CommandOnCooldown):
+            message = f"Try again in {max(1, int(error.retry_after) + 1)} seconds."
+        elif isinstance(error, app_commands.MissingPermissions):
+            message = "You need Manage Server to check the X watcher."
+        else:
+            event("DISCORD", "SLASH_COMMAND", command="x_session_health", status="failed", error_type=type(error).__name__)
+            message = "Unable to check the watcher. Please check the bot logs."
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        await send(message, ephemeral=True)
 
     @app_commands.command(name="clean_channel", description="Admin: delete recent messages from a channel")
     @app_commands.default_permissions(manage_messages=True)
