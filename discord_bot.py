@@ -760,6 +760,8 @@ class BlockBrainBot(commands.Bot):
         if not config.ENABLE_WALLET_TRACKER_FEATURE:
             self.remove_command("testwallets")
             self.tree.remove_command("testwallets")
+        from staking_help import setup as setup_staking_help
+        await setup_staking_help(self)
         from alpha_ping import setup as setup_alpha_ping
         await setup_alpha_ping(self)
         from engagement_commands import setup as setup_engagement_commands
