@@ -5,6 +5,7 @@ from collections import deque
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import time
@@ -16,6 +17,7 @@ from discord.ext import commands
 from staking_knowledge import FACTS
 
 
+logger = logging.getLogger(__name__)
 SITE = "https://staking.velcor3.com"
 API = SITE + "/api/integrations/discord/staking-help"
 SECRET = (os.getenv("DISCORD_SYNC_SECRET") or "").strip()
@@ -186,6 +188,7 @@ class StakingHelp(commands.Cog):
         if AI_KEY:
             from openai import AsyncOpenAI
             self._ai_client = AsyncOpenAI(api_key=AI_KEY, timeout=8.0, max_retries=0)
+        logger.info("[StakingHelp] AI answers %s", "enabled" if self._ai_client else "disabled: OPENAI_API_KEY missing")
 
     async def _answer(self, question: str) -> discord.Embed:
         if re.search(r"\b(seed phrase|private key|recovery phrase|mnemonic)\b", question, re.I):
@@ -205,8 +208,13 @@ class StakingHelp(commands.Cog):
                 answer = await explain_question(cleaned, self._ai_client)
                 if answer:
                     return answer_embed(answer, ai_generated=True)
-            except Exception:
+            except Exception as error:
                 # API errors and rate limits should not break Discord support.
+                logger.warning(
+                    "[StakingHelp] AI answer unavailable (%s, status=%s); using public rules fallback",
+                    type(error).__name__,
+                    getattr(error, "status_code", "n/a"),
+                )
                 self._ai_pause_until = time.monotonic() + 60
             finally:
                 if acquired:
