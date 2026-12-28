@@ -43,6 +43,12 @@ class StakingHelpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("future staking rewards only", embed.description)
         votes = await cog._answer("Do voters earn website $V3 points?")
         self.assertIn("separate Ping Bot Alpha points", votes.description)
+        score_drop = await cog._answer(
+            "If Skips lower my Alpha Score after I unlock a milestone, can I still claim its card later? "
+            "How is that different from the $V3 earned for posting an Alpha?"
+        )
+        self.assertIn("available to claim later", score_drop.description)
+        self.assertIn("50 $V3 separately", score_drop.description)
 
     async def test_ai_outage_keeps_support_available(self):
         class FailingCompletions:

@@ -133,6 +133,13 @@ async def explain_question(question: str, client, model: str = AI_MODEL) -> str 
 def common_answer(question: str) -> str | None:
     """Useful exact answers even when the AI provider is unavailable."""
     lower = question.lower()
+    if any(word in lower for word in ("skip", "score fall", "score drop", "score down", "score lower", "lose score", "lost score")) and any(word in lower for word in ("card", "milestone", "claim", "unlock")):
+        return (
+            "Yes. Skips can lower your current Alpha Score, but your best recorded score keeps a milestone card "
+            "you reached available to claim later. Each verified Alpha post earns 50 $V3 separately. "
+            "Claiming a card gives its one-time $V3 reward or activates its boost for future staking rewards; "
+            "a boost does not change $V3 you earned before claiming it."
+        )
     if ("boost" in lower or "alpha" in lower) and any(word in lower for word in ("past", "before", "retroactive", "already earned")):
         return "A claimed Alpha boost affects future staking rewards only. It does not multiply the $V3 you earned before claiming it. Your best Alpha Score still counts toward unlocking later cards."
     if "vote" in lower and any(word in lower for word in ("earn", "point", "reward", "$v3")):
