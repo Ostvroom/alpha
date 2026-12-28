@@ -20,6 +20,8 @@ Chat messages are still moderated and tracked, but never run commands.
 - `/batchrole`: select a role, then paste user IDs or attach a text file.
 - `/claim_roles_panel`, `/verification_panel`, `/crypto_payment_panel`: Manage Server.
 
+For read-only staking support commands and mention replies, see [STAKING_HELP.md](STAKING_HELP.md).
+
 ## TwittrAPI setup
 
 1. In https://app.twittrapi.com/ open Monitors, select the free Standard plan,
