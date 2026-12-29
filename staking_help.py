@@ -31,8 +31,9 @@ except ValueError:
 TOPICS = {
     "alpha": (
         "Alpha Score",
-        "Post an Alpha through the Ping Bot. Community Good Calls raise your current score and Skips can lower it. "
-        "Your best score keeps unlocked cards available. Each verified post earns 50 $V3 separately. "
+        "Alpha Score comes from votes on Alpha posts you make through the Ping Bot. Good Calls raise your score; "
+        "Skips lower it. Posting alone does not add score. Your current score sets your rank, and your best score "
+        "keeps reached cards unlocked. Each verified post earns 50 $V3 separately. "
         "Claim milestone cards on your website profile: 10, 25 and 50 score give $V3; "
         "100, 250 and 500 unlock staking boosts. Only the highest claimed boost applies to future staking rewards.",
     ),
