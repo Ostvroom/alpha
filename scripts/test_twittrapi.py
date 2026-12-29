@@ -3,9 +3,11 @@ import base64
 import hashlib
 import hmac
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -43,6 +45,17 @@ def repost(*urls):
     item["tweet"]["retweetOf"] = {
         "id": "77", "author": {"username": "0xRohitz"},
         "text": "Why should you hold? @everyone <@&123456789012345678>",
+        "media": [{"type": "photo", "url": url} for url in urls],
+    }
+    return item
+
+
+def quote(*urls):
+    item = tweet()
+    item["tweet"]["text"] = "Big win for the crew"
+    item["tweet"]["quoted"] = {
+        "id": "77", "author": {"username": "0xRohitz"},
+        "text": "Original prize post",
         "media": [{"type": "photo", "url": url} for url in urls],
     }
     return item
@@ -107,6 +120,52 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         self.register.assert_called_once_with(88, "123", "v3lcor3", "https://x.com/v3lcor3/status/123")
         with tw._store() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM reposts").fetchone()[0], 0)
+
+    async def test_quote_includes_quoted_image_and_monitored_tweet_link(self):
+        url = "https://pbs.twimg.com/media/quoted.png"
+        self.assertEqual(webhook(quote(url)), 204)
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            session.return_value.__aenter__.return_value.get = MagicMock(return_value=image_response())
+            await tw.deliver_pending(self.bot)
+        kwargs = self.bot.safe_send.await_args.kwargs
+        self.assertIn("VELCOR3 quoted @0xRohitz", kwargs["content"])
+        self.assertIn("Big win for the crew", kwargs["content"])
+        self.assertIn("Original prize post", kwargs["content"])
+        self.assertIn("<https://x.com/v3lcor3/status/123>", kwargs["content"])
+        self.assertEqual(len(kwargs["files"]), 1)
+        self.register.assert_called_once_with(88, "123", "v3lcor3", "https://x.com/v3lcor3/status/123")
+
+    async def test_quote_keeps_own_and_quoted_photos(self):
+        own = "https://pbs.twimg.com/media/own.png"
+        quoted = "https://pbs.twimg.com/media/quoted.png"
+        item = quote(quoted)
+        item["tweet"]["media"] = [{"type": "photo", "url": own}]
+        self.assertEqual(webhook(item), 204)
+        with tw._store() as db:
+            photos = json.loads(db.execute("SELECT photos FROM reposts WHERE tweet='123'").fetchone()[0])
+        self.assertEqual(photos, [own, quoted])
+
+    async def test_repost_of_quote_uses_nested_image(self):
+        url = "https://pbs.twimg.com/media/nested.png"
+        item = repost()
+        item["tweet"]["retweetOf"]["quoted"] = quote(url)["tweet"]["quoted"]
+        self.assertEqual(webhook(item), 204)
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            session.return_value.__aenter__.return_value.get = MagicMock(return_value=image_response())
+            await tw.deliver_pending(self.bot)
+        kwargs = self.bot.safe_send.await_args.kwargs
+        self.assertIn("VELCOR3 reposted @0xRohitz", kwargs["content"])
+        self.assertIn("Quoted @0xRohitz: Original prize post", kwargs["content"])
+        self.assertEqual(len(kwargs["files"]), 1)
+
+    async def test_existing_repost_queue_schema_is_upgraded(self):
+        with closing(sqlite3.connect(tw.DB)) as db, db:
+            db.execute("CREATE TABLE reposts (tweet TEXT PRIMARY KEY, original TEXT NOT NULL, "
+                       "author TEXT NOT NULL, body TEXT NOT NULL, photos TEXT NOT NULL)")
+            db.execute("INSERT INTO reposts VALUES ('old', '77', '0xRohitz', 'Old post', '[]')")
+        with tw._store() as db:
+            row = db.execute("SELECT kind FROM reposts WHERE tweet='old'").fetchone()
+            self.assertEqual(row["kind"], "repost")
 
     async def test_single_photo_serialized_as_discord_attachment(self):
         from discord.http import handle_message_parameters

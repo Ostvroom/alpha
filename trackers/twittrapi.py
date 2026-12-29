@@ -51,7 +51,10 @@ def _store():
         # Separate, short-lived metadata keeps existing alerts readable on upgrade.
         db.execute("""CREATE TABLE IF NOT EXISTS reposts (
             tweet TEXT PRIMARY KEY, original TEXT NOT NULL, author TEXT NOT NULL,
-            body TEXT NOT NULL, photos TEXT NOT NULL)""")
+            body TEXT NOT NULL, photos TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'repost')""")
+        if "kind" not in {column[1] for column in db.execute("PRAGMA table_info(reposts)")}:
+            db.execute("ALTER TABLE reposts ADD COLUMN kind TEXT NOT NULL DEFAULT 'repost'")
         db.execute("""CREATE TABLE IF NOT EXISTS monitor (
             handle TEXT PRIMARY KEY, since TEXT NOT NULL, legacy_id TEXT NOT NULL,
             last_hook INTEGER, last_pull INTEGER, pull_error TEXT)""")
@@ -73,29 +76,48 @@ def _store():
 
 def _save_repost(db, tid, tweet):
     original = tweet.get("retweetOf")
+    kind = "repost"
     if not isinstance(original, dict):
-        return
+        original = tweet.get("quoted")
+        kind = "quote"
+        if not isinstance(original, dict):
+            return
     author = original.get("author")
     name = str(author.get("username") or "").lstrip("@") if isinstance(author, dict) else ""
     oid = str(original.get("id") or "")
     if not re.fullmatch(r"[a-zA-Z0-9_]{1,15}", name) or not re.fullmatch(r"[0-9]{1,20}", oid):
         return
     photos = []
-    media = original.get("media") or tweet.get("media")
-    for item in media if isinstance(media, list) else []:
-        if not isinstance(item, dict) or item.get("type") != "photo":
-            continue
-        for key in ("url", "previewUrl"):
-            url = item.get(key)
-            if isinstance(url, str) and len(url) <= 1024 and PHOTO.fullmatch(url):
-                if url not in photos:
-                    photos.append(url)
+    # A quote's image can belong to the new post or to the quoted post. A
+    # retweet of a quote puts the image one level below retweetOf.
+    sources = (tweet, original) if kind == "quote" else (original, original.get("quoted"), tweet)
+    for source in sources:
+        media = source.get("media") if isinstance(source, dict) else None
+        for item in media if isinstance(media, list) else []:
+            if not isinstance(item, dict) or item.get("type") != "photo":
+                continue
+            for key in ("url", "previewUrl"):
+                url = item.get(key)
+                if isinstance(url, str) and len(url) <= 1024 and PHOTO.fullmatch(url):
+                    if url not in photos:
+                        photos.append(url)
+                    break
+            if len(photos) == 4:
                 break
         if len(photos) == 4:
             break
-    body = original.get("text")
-    db.execute("INSERT OR IGNORE INTO reposts VALUES (?,?,?,?,?)",
-               (tid, oid, name, body[:1800] if isinstance(body, str) else "", json.dumps(photos)))
+    body = str(original.get("text") or "")
+    if kind == "quote":
+        body = f"{str(tweet.get('text') or '').strip()}\n\nQuoted @{name}: {body}".strip()
+    else:
+        quoted = original.get("quoted")
+        if isinstance(quoted, dict) and quoted.get("text"):
+            quoted_author = quoted.get("author")
+            quoted_name = str(quoted_author.get("username") or "").lstrip("@") if isinstance(quoted_author, dict) else ""
+            label = f"@{quoted_name}: " if re.fullmatch(r"[a-zA-Z0-9_]{1,15}", quoted_name) else ""
+            body = f"{body}\n\nQuoted {label}{quoted['text']}"
+    db.execute("INSERT OR IGNORE INTO reposts(tweet,original,author,body,photos,kind) VALUES (?,?,?,?,?,?)",
+               (tid, oid, name, body[:1800], json.dumps(photos), kind))
 
 
 def _queue(db, item, source):
@@ -337,9 +359,12 @@ async def _photo_file(session, url, index):
 
 
 async def _send_repost(bot, channel, row, prefix, view):
-    url = f"https://x.com/{row['author']}/status/{row['original']}"
+    is_quote = row["kind"] == "quote"
+    url = (f"https://x.com/{row['handle']}/status/{row['tweet']}" if is_quote
+           else f"https://x.com/{row['author']}/status/{row['original']}")
     name = "VELCOR3" if row["handle"] == "v3lcor3" else row["handle"]
-    heading = discord.utils.escape_mentions(f"🔁 **{name} reposted @{row['author']}**")
+    action = "quoted" if is_quote else "reposted"
+    heading = discord.utils.escape_mentions(f"{'💬' if is_quote else '🔁'} **{name} {action} @{row['author']}**")
     photos = json.loads(row["photos"])
     files = []
     if photos:
