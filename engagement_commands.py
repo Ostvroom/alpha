@@ -139,7 +139,7 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         )
         embed.set_thumbnail(url=target.display_avatar.url)
         embed.add_field(name="Alpha points", value=f"**{s['total']:,}**")
-        embed.add_field(name="Alpha score", value=f"**{s['score']:+d}**")
+        embed.add_field(name="Vote Score", value=f"**{s['score']:+d}**")
         embed.add_field(name="Caller rank", value=f"**{rank}**")
         embed.add_field(
             name="Points breakdown",
@@ -225,7 +225,7 @@ class EngagementCommands(commands.Cog, name="Engagement"):
                 inline=False,
             )
 
-        embed.set_footer(text="Engagement points · separate from $V3 and Alpha Score")
+        embed.set_footer(text="Engagement points · separate from $V3 and Vote Score")
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------------------------------------------------------- server
