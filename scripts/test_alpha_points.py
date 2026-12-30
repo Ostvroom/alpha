@@ -1,6 +1,9 @@
 """Offline checks: Alpha reporting must not change the shared points ledger."""
 import tempfile
 import unittest
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -50,7 +53,7 @@ class AlphaPointsTest(unittest.IsolatedAsyncioTestCase):
         stats = engagement.get_alpha_breakdown(1, 7)
         self.assertEqual(stats["points"], {"alpha_call": 25, "vote_cast": 3, "call_vote_received": -3})
         self.assertEqual((stats["total"], stats["score"], stats["calls"]), (25, -1, 1))
-        self.assertEqual((stats["weekly_points"], stats["weekly_score"], stats["weekly_calls"]), (25, -1, 1))
+        self.assertEqual((stats["weekly_points"], stats["weekly_score"], stats["weekly_calls"]), (25, -1, 0))
         self.assertEqual(stats["best"]["message_id"], 10)
         self.assertGreater(before, 25)
         self.assertEqual(engagement.get_user_breakdown(7)["total"], before)
@@ -83,3 +86,61 @@ class AlphaPointsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("channels/1/9/46", embed.fields[-1].value)
         for unrelated in ("Meme", "Chat", "X engagement", "Daily cap"):
             self.assertNotIn(unrelated, str(embed.to_dict()))
+
+    async def test_two_distinct_good_calls_qualify_once(self):
+        alpha_ping.save_alpha_post(1, 9, 99, 7, "new call")
+        post = alpha_ping.get_post_by_message(99)
+        self.assertEqual(post["reward_verified"], 0)
+        self.assertEqual(alpha_ping.get_weekly_poster_score(1, 7)[1], 0)
+        self.assertEqual(alpha_ping.cast_vote(post["id"], 7, "cook", 7, 1), "self_vote")
+        self.assertEqual(alpha_ping.cast_vote(post["id"], 8, "cook", 7, 1), "new")
+        self.assertEqual(alpha_ping.cast_vote(post["id"], 8, "cook", 7, 1), "already_same")
+        self.assertEqual(alpha_ping.get_post_by_message(99)["reward_verified"], 0)
+        self.assertEqual(alpha_ping.cast_vote(post["id"], 9, "skip", 7, 1), "new")
+        self.assertEqual(alpha_ping.get_post_by_message(99)["reward_verified"], 0)
+        self.assertEqual(alpha_ping.cast_vote(post["id"], 9, "cook", 7, 1), "changed")
+        qualified = alpha_ping.get_post_by_message(99)
+        self.assertEqual(qualified["reward_verified"], 1)
+        self.assertEqual(alpha_ping.get_weekly_poster_score(1, 7)[1], 1)
+
+        member = SimpleNamespace(id=7)
+        guild = SimpleNamespace(get_member=lambda uid: member)
+        bot = SimpleNamespace(get_guild=lambda gid: guild)
+        with patch.object(engagement, "award_call_posted", return_value=(True, "ok", 25)) as award:
+            self.assertTrue(await alpha_ping.award_qualified_post(bot, qualified))
+            self.assertFalse(await alpha_ping.award_qualified_post(bot, alpha_ping.get_post_by_message(99)))
+            award.assert_called_once()
+        self.assertEqual(len(alpha_ping.pending_verified_post_awards()), 0)
+        alpha_ping.cast_vote(post["id"], 9, "skip", 7, 1)
+        self.assertEqual(alpha_ping.get_weekly_poster_score(1, 7)[1], 1)
+
+    def test_existing_calls_keep_their_paid_baseline(self):
+        with closing(sqlite3.connect(alpha_ping.DB_PATH)) as conn, conn:
+            conn.execute("DROP TABLE alpha_posts")
+            conn.execute(
+                "CREATE TABLE alpha_posts (id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, "
+                "channel_id INTEGER NOT NULL, message_id INTEGER NOT NULL UNIQUE, "
+                "poster_id INTEGER NOT NULL, content TEXT NOT NULL, handle TEXT, "
+                "kind TEXT NOT NULL DEFAULT 'alpha', posted_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO alpha_posts (guild_id,channel_id,message_id,poster_id,content,kind,posted_at) "
+                "VALUES (1,9,101,7,'old call','alpha',?)",
+                (alpha_ping.datetime.now(alpha_ping.timezone.utc).isoformat(),),
+            )
+        alpha_ping.init_alpha_tables()
+        old = alpha_ping.get_post_by_message(101)
+        self.assertEqual((old["reward_verified"], old["posting_award_done"]), (1, 1))
+        self.assertEqual(alpha_ping.get_weekly_poster_score(1, 7)[1], 1)
+
+    def test_qualification_counts_in_vote_week(self):
+        alpha_ping.save_alpha_post(1, 9, 102, 7, "earlier call")
+        post = alpha_ping.get_post_by_message(102)
+        with closing(sqlite3.connect(alpha_ping.DB_PATH)) as conn, conn:
+            conn.execute(
+                "UPDATE alpha_posts SET posted_at=? WHERE id=?",
+                ((datetime.now(timezone.utc) - timedelta(days=8)).isoformat(), post["id"]),
+            )
+        alpha_ping.cast_vote(post["id"], 8, "cook", 7, 1)
+        alpha_ping.cast_vote(post["id"], 9, "cook", 7, 1)
+        self.assertEqual(alpha_ping.get_weekly_poster_score(1, 7)[1], 1)

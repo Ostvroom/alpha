@@ -48,7 +48,8 @@ class StakingHelpTests(unittest.IsolatedAsyncioTestCase):
             "How is that different from the $V3 earned for posting an Alpha?"
         )
         self.assertIn("available to claim later", score_drop.description)
-        self.assertIn("50 $V3 separately", score_drop.description)
+        self.assertIn("two different members vote Good Call", score_drop.description)
+        self.assertIn("50 $V3", score_drop.description)
 
     async def test_ai_outage_keeps_support_available(self):
         class FailingCompletions:

@@ -9,6 +9,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence, Tuple
+from uuid import uuid4
 
 import aiohttp
 import discord
@@ -121,7 +122,8 @@ def init_alpha_tables() -> None:
             "guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, "
             "message_id INTEGER NOT NULL UNIQUE, poster_id INTEGER NOT NULL, "
             "content TEXT NOT NULL, handle TEXT, kind TEXT NOT NULL DEFAULT 'alpha', "
-            "posted_at TEXT NOT NULL)"
+            "posted_at TEXT NOT NULL, reward_verified INTEGER NOT NULL DEFAULT 0, "
+            "reward_verified_at TEXT, posting_award_done INTEGER NOT NULL DEFAULT 0)"
         )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS alpha_votes (post_id INTEGER NOT NULL, "
@@ -150,6 +152,15 @@ def init_alpha_tables() -> None:
             _migrate_alpha_scores_kind(conn)
         except Exception:
             logger.exception("[AlphaPing] Schema migration for kind column failed")
+        # Existing calls have already been counted by the website and paid
+        # under the previous rule. Defaults preserve that baseline exactly.
+        post_columns = _column_names(conn, "alpha_posts")
+        if "reward_verified" not in post_columns:
+            conn.execute("ALTER TABLE alpha_posts ADD COLUMN reward_verified INTEGER NOT NULL DEFAULT 1")
+        if "reward_verified_at" not in post_columns:
+            conn.execute("ALTER TABLE alpha_posts ADD COLUMN reward_verified_at TEXT")
+        if "posting_award_done" not in post_columns:
+            conn.execute("ALTER TABLE alpha_posts ADD COLUMN posting_award_done INTEGER NOT NULL DEFAULT 1")
         # Seed one recoverable event for existing votes. Future vote changes
         # append their net delta, so weekly seasons never reset lifetime score.
         conn.execute(
@@ -168,12 +179,15 @@ def init_alpha_tables() -> None:
 def save_alpha_post(guild_id: int, channel_id: int, message_id: int,
                     poster_id: int, content: str, kind: str = "alpha") -> None:
     with closing(_db()) as conn, conn:
+        posted_at = datetime.now(timezone.utc).isoformat()
+        verified = int(kind != "alpha")
         cursor = conn.execute(
             "INSERT OR IGNORE INTO alpha_posts "
-            "(guild_id, channel_id, message_id, poster_id, content, handle, kind, posted_at) "
-            "VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
+            "(guild_id, channel_id, message_id, poster_id, content, handle, kind, posted_at, "
+            "reward_verified, reward_verified_at, posting_award_done) "
+            "VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
             (guild_id, channel_id, message_id, poster_id, content[:4000], kind,
-             datetime.now(timezone.utc).isoformat()),
+             posted_at, verified, posted_at if verified else None, verified),
         )
         if cursor.rowcount:
             conn.execute(
@@ -189,6 +203,24 @@ def get_post_by_message(message_id: int) -> Optional[sqlite3.Row]:
         return conn.execute(
             "SELECT * FROM alpha_posts WHERE message_id = ?", (message_id,)
         ).fetchone()
+
+
+def pending_verified_post_awards(limit: int = 100) -> list[sqlite3.Row]:
+    """New qualified Alpha posts whose idempotent Ping Bot award needs a retry."""
+    with closing(_db()) as conn:
+        return conn.execute(
+            "SELECT * FROM alpha_posts WHERE kind='alpha' AND reward_verified=1 "
+            "AND posting_award_done=0 ORDER BY reward_verified_at, id LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+
+
+def finish_posting_award(post_id: int) -> None:
+    with closing(_db()) as conn, conn:
+        conn.execute(
+            "UPDATE alpha_posts SET posting_award_done=1 WHERE id=? AND reward_verified=1",
+            (int(post_id),),
+        )
 
 
 def get_poster_score(guild_id: int, user_id: int, kind: str = "alpha") -> Tuple[int, int]:
@@ -242,7 +274,8 @@ def get_weekly_poster_score(
         ).fetchone()
         calls_row = conn.execute(
             "SELECT COUNT(*) AS calls FROM alpha_posts WHERE "
-            + guild_clause + "poster_id = ? AND kind = ? AND posted_at >= ?",
+            + guild_clause + "poster_id = ? AND kind = ? AND reward_verified=1 "
+            "AND COALESCE(reward_verified_at, posted_at) >= ?",
             call_params,
         ).fetchone()
     return int(score_row["score"] or 0), int(calls_row["calls"] or 0), monday.isoformat()
@@ -255,6 +288,8 @@ def _vote_delta(vote: str) -> int:
 
 def cast_vote(post_id: int, voter_id: int, vote: str,
               poster_id: int, guild_id: int, kind: str = "alpha") -> str:
+    if int(voter_id) == int(poster_id):
+        return "self_vote"
     with closing(_db()) as conn, conn:
         voted_at = datetime.now(timezone.utc).isoformat()
         existing = conn.execute(
@@ -289,9 +324,20 @@ def cast_vote(post_id: int, voter_id: int, vote: str,
             "INSERT INTO alpha_score_events "
             "(event_key, guild_id, user_id, kind, post_id, voter_id, score_delta, occurred_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (f"vote:{post_id}:{voter_id}:{voted_at}", guild_id, poster_id,
+            (f"vote:{post_id}:{voter_id}:{uuid4().hex}", guild_id, poster_id,
              kind, post_id, voter_id, net, voted_at),
         )
+        if kind == "alpha":
+            # The vote table's (post_id, voter_id) key makes these two
+            # positive votes come from distinct members. Once qualified, a
+            # later vote edit never retracts an already awarded balance.
+            conn.execute(
+                "UPDATE alpha_posts SET reward_verified=1, reward_verified_at=? "
+                "WHERE id=? AND kind='alpha' AND reward_verified=0 AND "
+                "(SELECT COUNT(*) FROM alpha_votes WHERE post_id=? "
+                "AND vote IN ('cook','good')) >= 2",
+                (voted_at, int(post_id), int(post_id)),
+            )
         return result
 
 
@@ -484,7 +530,7 @@ def build_alert_embed(kind: str, caller: discord.Member, link: str, text: str,
     if kind != "meme":
         embed.add_field(
             name="📌 Status",
-            value="`LIVE VOTING` • `COMMUNITY SIGNAL`",
+            value="`LIVE VOTING` • `POST REWARD PENDING: 0/2 GOOD CALLS`",
             inline=False,
         )
     embed.set_thumbnail(url=thumbnail_url or caller.display_avatar.url)
@@ -492,6 +538,33 @@ def build_alert_embed(kind: str, caller: discord.Member, link: str, text: str,
         embed.set_image(url=image_url)
     embed.set_footer(text=f"{_BRAND} • Cook {SCORE_COOK:+d} · Skip {SCORE_SKIP:+d} · Vote below")
     return embed
+
+
+async def award_qualified_post(bot: commands.Bot, post: sqlite3.Row) -> bool:
+    """Pay a qualified call once; a restart can retry a crash between DB writes."""
+    if post["kind"] != "alpha" or not post["reward_verified"] or post["posting_award_done"]:
+        return False
+    guild = bot.get_guild(int(post["guild_id"]))
+    if guild is None:
+        return False
+    member = guild.get_member(int(post["poster_id"]))
+    if member is None:
+        try:
+            member = await asyncio.wait_for(guild.fetch_member(int(post["poster_id"])), timeout=5)
+        except (discord.HTTPException, asyncio.TimeoutError):
+            return False
+    try:
+        import engagement
+
+        await asyncio.to_thread(
+            engagement.award_call_posted, int(post["poster_id"]), "alpha",
+            int(post["message_id"]), member,
+        )
+        await asyncio.to_thread(finish_posting_award, int(post["id"]))
+        return True
+    except Exception as error:
+        logger.warning("[AlphaPing] qualified post award retry needed: %s", type(error).__name__)
+        return False
 
 
 class AlertVoteView(discord.ui.View):
@@ -553,9 +626,10 @@ class AlertVoteView(discord.ui.View):
             post["poster_id"], post["guild_id"], kind,
         )
         label = "Cook" if vote == "cook" else "Skip"
-        if result == "already_same":
+        if result in {"already_same", "self_vote"}:
             await interaction.response.send_message(
-                f"You already voted **{label}**.", ephemeral=True
+                f"You already voted **{label}**." if result == "already_same" else "You cannot vote on your own call.",
+                ephemeral=True,
             )
             return
 
@@ -571,6 +645,9 @@ class AlertVoteView(discord.ui.View):
             engagement.award_vote_received(
                 post["poster_id"], post["id"], interaction.user.id, vote
             )
+            qualified_post = get_post_by_message(interaction.message.id)
+            if kind == "alpha" and qualified_post and qualified_post["reward_verified"]:
+                await award_qualified_post(interaction.client, qualified_post)
             # Queue the caller's updated Alpha Score for the staking mirror.
             # Keep even the local lookup off the interaction event loop.
             asyncio.create_task(
@@ -583,6 +660,7 @@ class AlertVoteView(discord.ui.View):
 
         cook_votes, skip_votes = get_vote_counts(post["id"])
         score, _ = get_poster_score(post["guild_id"], post["poster_id"], kind)
+        qualified_post = get_post_by_message(interaction.message.id)
         self.cook_button.label = f"Cook {cook_votes}"
         self.skip_button.label = f"Skip {skip_votes}"
         if interaction.message.embeds:
@@ -605,6 +683,10 @@ class AlertVoteView(discord.ui.View):
                         value=_sentiment_field(cook_votes, skip_votes),
                         inline=False,
                     )
+                elif field.name == "📌 Status" and kind == "alpha":
+                    status = ("`LIVE VOTING` • `POST REWARD QUALIFIED`" if qualified_post and qualified_post["reward_verified"]
+                              else f"`LIVE VOTING` • `POST REWARD PENDING: {cook_votes}/2 GOOD CALLS`")
+                    embed.set_field_at(index, name="📌 Status", value=status, inline=False)
             await interaction.message.edit(embed=embed, view=self)
 
         action = "changed to" if result == "changed" else "recorded as"
@@ -616,8 +698,24 @@ class AlertVoteView(discord.ui.View):
 class MarketAlertsCog(commands.Cog, name="MarketAlerts"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._award_reconcile_lock = asyncio.Lock()
         init_alpha_tables()
         bot.add_view(AlertVoteView())
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        if self._award_reconcile_lock.locked():
+            return
+        async with self._award_reconcile_lock:
+            for _ in range(20):
+                posts = await asyncio.to_thread(pending_verified_post_awards, 30)
+                if not posts:
+                    break
+                completed = 0
+                for post in posts:
+                    completed += int(await award_qualified_post(self.bot, post))
+                if completed == 0:
+                    break
 
     async def _post_alert(self, ctx: commands.Context, kind: str,
                           channel_ids: Sequence[int], role_id: int,
@@ -684,14 +782,15 @@ class MarketAlertsCog(commands.Cog, name="MarketAlerts"):
             await ctx.send("Could not create the alert.", delete_after=8)
             return
 
-        # Engagement points for posting the call. Keyed on the posted message
-        # id so a retry can't double-pay. Never allowed to break posting.
-        try:
-            import engagement
+        # Meme calls keep their existing award. New Alpha calls wait for two
+        # distinct Good Calls; the vote handler pays their posting award once.
+        if kind != "alpha":
+            try:
+                import engagement
 
-            engagement.award_call_posted(ctx.author.id, kind, posted.id, member=ctx.author)
-        except Exception as e:
-            logger.warning("[AlphaPing] engagement call award failed: %s", e)
+                engagement.award_call_posted(ctx.author.id, kind, posted.id, member=ctx.author)
+            except Exception as e:
+                logger.warning("[AlphaPing] engagement call award failed: %s", e)
 
     @community_command(name="alpha", description="Post an alpha call with a link, description or image")
     async def alpha(self, ctx: commands.Context, link: str = "", description: str = "",

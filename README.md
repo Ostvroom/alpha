@@ -13,6 +13,10 @@ Select a slash command under VELCOR3 in Discord. Use `/help` to browse commands,
 Chat messages are still moderated and tracked, but never run commands.
 
 - `/alpha`: provide a link, description or image in a configured alpha channel.
+  New calls need Good Call votes from two different members before the caller
+  receives the Ping Bot posting points and, if eligible, the website's 50 $V3
+  post reward. Vote points and Vote Score still update when a vote is cast.
+  Calls paid before this rule keep their existing rewards.
 - `/meme`: provide a contract, optionally a link, description and image. The
   address appears in the alert, not a user message. Bots that ignore bot posts
   may need a member to share the address separately.

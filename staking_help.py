@@ -33,7 +33,8 @@ TOPICS = {
         "Vote Score",
         "Vote Score comes from votes on Alpha posts you make through the Ping Bot. Good Calls raise your score; "
         "Skips lower it. Posting alone does not add score. Your current score sets your rank, and your best score "
-        "keeps reached cards unlocked. Each verified post earns 50 $V3 separately. "
+        "keeps reached cards unlocked. A new post needs Good Call votes from two different members "
+        "before its separate posting reward qualifies: 50 $V3 for an eligible linked holder. "
         "Claim milestone cards on your website profile: 10, 25 and 50 score give $V3; "
         "100, 250 and 500 unlock staking boosts. Only the highest claimed boost applies to future staking rewards.",
     ),
@@ -139,14 +140,15 @@ def common_answer(question: str) -> str | None:
     if any(word in lower for word in ("skip", "score fall", "score drop", "score down", "score lower", "lose score", "lost score")) and any(word in lower for word in ("card", "milestone", "claim", "unlock")):
         return (
             "Yes. Skips can lower your current Vote Score, but your best recorded score keeps a milestone card "
-            "you reached available to claim later. Each verified Alpha post earns 50 $V3 separately. "
+            "you reached available to claim later. A new Alpha post earns its separate 50 $V3 "
+            "only after two different members vote Good Call, if the caller is an eligible linked holder. "
             "Claiming a card gives its one-time $V3 reward or activates its boost for future staking rewards; "
             "a boost does not change $V3 you earned before claiming it."
         )
     if ("boost" in lower or "alpha" in lower) and any(word in lower for word in ("past", "before", "retroactive", "already earned")):
         return "A claimed Alpha boost affects future staking rewards only. It does not multiply the $V3 you earned before claiming it. Your best Vote Score still counts toward unlocking later cards."
     if "vote" in lower and any(word in lower for word in ("earn", "point", "reward", "$v3")):
-        return "Voting can earn separate Ping Bot Alpha points when eligible. It does not directly give spendable website $V3. Good Call and Skip votes change the caller's Vote Score; verified Alpha posts earn the caller 50 $V3 separately."
+        return "Voting can earn separate Ping Bot Alpha points when eligible. It does not directly give spendable website $V3. Good Call and Skip votes change the caller's Vote Score. A new post needs Good Calls from two different members before its posting reward qualifies; eligible linked holders then earn 50 $V3 separately."
     if any(word in lower for word in ("sell", "sold", "transfer", "last nft", "freeze", "locked")):
         return "When your shared account no longer holds a Velcorian, staking stops and saved $V3 may be locked. Buying or linking another NFT will not automatically unlock that saved balance; contact the team for review."
     if any(word in lower for word in ("first day", "24 hour", "24h", "instant", "when payout", "next payout")):

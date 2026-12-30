@@ -26,7 +26,7 @@ _COLOR = 0x00C4FF
 # Friendly labels for the ledger's event_type values.
 _TYPE_LABELS = {
     "message_activity": "💬 Chat",
-    "alpha_call": "📣 Calls posted",
+    "alpha_call": "📣 Qualified calls",
     "vote_cast": "🗳️ Votes cast",
     "call_vote_received": "⭐ Votes received",
     "x_engage": "🚀 X engagement",
@@ -144,7 +144,7 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         embed.add_field(
             name="Points breakdown",
             value=(
-                f"Calls posted: **{points['alpha_call']:+d}**\n"
+                f"Qualified calls: **{points['alpha_call']:+d}**\n"
                 f"Votes cast: **{points['vote_cast']:+d}**\n"
                 f"Votes received (net): **{points['call_vote_received']:+d}**"
             ),
@@ -160,7 +160,7 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         )
         embed.add_field(
             name="This week · since Monday UTC",
-            value=f"Points: **{s['weekly_points']:+d}** · Score: **{s['weekly_score']:+d}** · Calls: **{s['weekly_calls']}**",
+            value=f"Points: **{s['weekly_points']:+d}** · Score: **{s['weekly_score']:+d}** · Qualified calls: **{s['weekly_calls']}**",
             inline=False,
         )
         best = s["best"]
