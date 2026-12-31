@@ -94,133 +94,192 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         self.bot = MagicMock()
         self.bot.safe_send = AsyncMock(return_value=SimpleNamespace(id=88))
 
-    async def test_repost_gallery_and_duplicate_preserve_engagement(self):
-        urls = [f"https://pbs.twimg.com/media/pic_{i}?format=png&name=large" for i in range(5)]
-        item = repost(urls[0], *urls, "https://pbs.twimg.com.evil.example/media/fake.jpg")
-        self.assertEqual(webhook(item), 204)
-        self.assertEqual(webhook(item), 204)
-        with patch.object(tw.aiohttp, "ClientSession") as session:
-            get = session.return_value.__aenter__.return_value.get = MagicMock()
-            get.side_effect = [image_response() for _ in range(4)]
-            await tw.deliver_pending(self.bot)
-            await tw.deliver_pending(self.bot)
-            self.assertEqual([c.args[0] for c in get.call_args_list], urls[:4])
-            self.assertTrue(all(c.kwargs["allow_redirects"] is False for c in get.call_args_list))
+        self.channel = self.bot.get_channel.return_value
+        self.message = SimpleNamespace(
+            content="<@&17>\nhttps://x.com/v3lcor3/status/123",
+            embeds=[], attachments=[], edit=AsyncMock())
+        self.channel.fetch_message = AsyncMock(return_value=self.message)
+
+    async def check_now(self):
+        with tw._store() as db:
+            db.execute("UPDATE preview_jobs SET due=0")
+        await tw.check_pending_preview(self.bot)
+
+    def assert_one_link(self):
         self.bot.safe_send.assert_awaited_once()
         kwargs = self.bot.safe_send.await_args.kwargs
+        self.assertEqual(set(kwargs), {"content", "view"})
+        self.assertEqual(kwargs["content"], "<@&17>\nhttps://x.com/v3lcor3/status/123")
         self.assertEqual(len(kwargs["view"].children), 2)
-        self.assertEqual([f.filename for f in kwargs["files"]], [f"photo-{i}.png" for i in range(1, 5)])
-        self.assertEqual([f.fp.read() for f in kwargs["files"]], [PNG] * 4)
-        self.assertIn("VELCOR3 reposted @0xRohitz", kwargs["content"])
-        self.assertIn("<https://x.com/0xRohitz/status/77>", kwargs["content"])
-        self.assertIn("Why should you hold?", kwargs["content"])
-        self.assertNotIn("@everyone", kwargs["content"])
-        self.assertEqual(kwargs["content"].count("<@&"), 1)
-        self.assertTrue(kwargs["content"].startswith("<@&17>"))
-        self.register.assert_called_once_with(88, "123", "v3lcor3", "https://x.com/v3lcor3/status/123")
-        with tw._store() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM reposts").fetchone()[0], 0)
-
-    async def test_quote_includes_quoted_image_and_monitored_tweet_link(self):
-        url = "https://pbs.twimg.com/media/quoted.png"
-        self.assertEqual(webhook(quote(url)), 204)
-        with patch.object(tw.aiohttp, "ClientSession") as session:
-            session.return_value.__aenter__.return_value.get = MagicMock(return_value=image_response())
-            await tw.deliver_pending(self.bot)
-        kwargs = self.bot.safe_send.await_args.kwargs
-        self.assertIn("VELCOR3 quoted @0xRohitz", kwargs["content"])
-        self.assertIn("Big win for the crew", kwargs["content"])
-        self.assertIn("Original prize post", kwargs["content"])
-        self.assertIn("<https://x.com/v3lcor3/status/123>", kwargs["content"])
-        self.assertEqual(len(kwargs["files"]), 1)
         self.register.assert_called_once_with(88, "123", "v3lcor3", "https://x.com/v3lcor3/status/123")
 
-    async def test_quote_keeps_own_and_quoted_photos(self):
-        own = "https://pbs.twimg.com/media/own.png"
-        quoted = "https://pbs.twimg.com/media/quoted.png"
-        item = quote(quoted)
-        item["tweet"]["media"] = [{"type": "photo", "url": own}]
+    async def test_quote_uses_one_link_and_falls_back_to_gallery_without_reping(self):
+        item = quote("https://pbs.twimg.com/media/quoted.png")
+        item["tweet"]["text"] += " https://x.com/other/status/99 @everyone"
+        item["tweet"]["media"] = [{"type": "photo", "url": "https://pbs.twimg.com/media/own.png"}]
         self.assertEqual(webhook(item), 204)
-        with tw._store() as db:
-            photos = json.loads(db.execute("SELECT photos FROM reposts WHERE tweet='123'").fetchone()[0])
-        self.assertEqual(photos, [own, quoted])
-
-    async def test_repost_of_quote_uses_nested_image(self):
-        url = "https://pbs.twimg.com/media/nested.png"
-        item = repost()
-        item["tweet"]["retweetOf"]["quoted"] = quote(url)["tweet"]["quoted"]
         self.assertEqual(webhook(item), 204)
+        self.message.embeds = [tw.discord.Embed(description="text only")]
         with patch.object(tw.aiohttp, "ClientSession") as session:
-            session.return_value.__aenter__.return_value.get = MagicMock(return_value=image_response())
+            get = session.return_value.__aenter__.return_value.get = MagicMock()
+            get.side_effect = [image_response(), image_response()]
             await tw.deliver_pending(self.bot)
-        kwargs = self.bot.safe_send.await_args.kwargs
-        self.assertIn("VELCOR3 reposted @0xRohitz", kwargs["content"])
-        self.assertIn("Quoted @0xRohitz: Original prize post", kwargs["content"])
-        self.assertEqual(len(kwargs["files"]), 1)
+            await tw.check_pending_preview(self.bot)
+            self.channel.fetch_message.assert_not_awaited()
+            session.assert_not_called()
+            await self.check_now()
+            await self.check_now()
+            self.assertEqual([c.args[0] for c in get.call_args_list],
+                             ["https://pbs.twimg.com/media/own.png", "https://pbs.twimg.com/media/quoted.png"])
+            self.assertTrue(all(c.kwargs["allow_redirects"] is False for c in get.call_args_list))
+        self.assert_one_link()
+        self.channel.fetch_message.assert_awaited_once_with(88)
+        self.message.edit.assert_awaited_once()
+        kwargs = self.message.edit.await_args.kwargs
+        self.assertEqual(kwargs["content"], "<@&17>\n<https://x.com/v3lcor3/status/123>")
+        self.assertEqual(kwargs["embeds"], [])
+        self.assertEqual(kwargs["allowed_mentions"].to_dict()["parse"], [])
+        self.assertNotIn("view", kwargs)
+        self.assertEqual([f.fp.read() for f in kwargs["attachments"]], [PNG, PNG])
 
-    async def test_existing_repost_queue_schema_is_upgraded(self):
-        with closing(sqlite3.connect(tw.DB)) as db, db:
-            db.execute("CREATE TABLE reposts (tweet TEXT PRIMARY KEY, original TEXT NOT NULL, "
-                       "author TEXT NOT NULL, body TEXT NOT NULL, photos TEXT NOT NULL)")
-            db.execute("INSERT INTO reposts VALUES ('old', '77', '0xRohitz', 'Old post', '[]')")
-        with tw._store() as db:
-            row = db.execute("SELECT kind FROM reposts WHERE tweet='old'").fetchone()
-            self.assertEqual(row["kind"], "repost")
+    async def test_repost_uses_monitored_link_and_preserves_native_image(self):
+        url = "https://pbs.twimg.com/media/original.png"
+        webhook(repost(url))
+        self.message.embeds = [tw.discord.Embed().set_image(url=url)]
+        await tw.deliver_pending(self.bot)
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            await self.check_now()
+            session.assert_not_called()
+        self.channel.fetch_message.assert_awaited_once_with(88)
+        self.message.edit.assert_not_awaited()
+        self.assert_one_link()
 
-    async def test_single_photo_serialized_as_discord_attachment(self):
+    async def test_original_video_preview_preserved(self):
+        url = "https://pbs.twimg.com/ext_tw_video_thumb/123/pu/img/poster.jpg"
+        item = tweet()
+        item["tweet"]["media"] = [{"type": "video", "previewUrl": url}]
+        webhook(item)
+        self.message.embeds = [tw.discord.Embed.from_dict({
+            "video": {"url": "https://example.org/movie.mp4"}, "thumbnail": {"url": url}})]
+        await tw.deliver_pending(self.bot)
+        await self.check_now()
+        self.channel.fetch_message.assert_awaited_once_with(88)
+        self.message.edit.assert_not_awaited()
+        self.assert_one_link()
+
+    async def test_original_photo_repair_serializes_discord_upload(self):
         from discord.http import handle_message_parameters
-        webhook(repost("https://pbs.twimg.com/media/post.png"))
+        item = tweet()
+        item["tweet"]["media"] = [{"type": "photo", "url": "https://pbs.twimg.com/media/original.png"}]
+        webhook(item)
         payloads = []
 
-        async def serialize(channel, **kwargs):
+        async def serialize(**kwargs):
             with handle_message_parameters(**kwargs) as params:
                 payload = json.loads(params.multipart[0]["value"])
                 payloads.append((payload, params.multipart[1]["value"].read()))
-            return SimpleNamespace(id=88)
 
-        self.bot.safe_send.side_effect = serialize
+        self.message.edit.side_effect = serialize
+        await tw.deliver_pending(self.bot)
         with patch.object(tw.aiohttp, "ClientSession") as session:
             session.return_value.__aenter__.return_value.get = MagicMock(return_value=image_response())
-            await tw.deliver_pending(self.bot)
+            await self.check_now()
+        self.assert_one_link()
         self.assertEqual(len(payloads), 1)
         payload, image = payloads[0]
         self.assertEqual(image, PNG)
         self.assertEqual(payload["attachments"][0]["filename"], "photo-1.png")
-        self.assertEqual(len(payload["components"][0]["components"]), 2)
-        self.register.assert_called_once()
+        self.assertNotIn("components", payload)
+        self.assertEqual(payload["allowed_mentions"]["parse"], [])
 
-    async def test_recovery_photo_upload_rejected_falls_back_to_embed(self):
-        url = "https://pbs.twimg.com/media/safe.png"
-        item = repost("https://other.example/media/foo", url)
-        self.bot.safe_send.side_effect = [
-            tw.discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "missing permission"),
-            SimpleNamespace(id=88)]
+    async def test_recovery_repost_of_quote_upload_rejected_uses_image_embed(self):
+        url = "https://pbs.twimg.com/media/nested.png"
+        item = repost()
+        item["tweet"]["retweetOf"]["quoted"] = quote(url)["tweet"]["quoted"]
+        self.message.edit.side_effect = [
+            tw.discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "missing permission"), None]
         with patch.object(tw.aiohttp, "ClientSession") as session:
             get = session.return_value.__aenter__.return_value.get = MagicMock()
             get.side_effect = [page([item], "99"), image_response()]
             await tw.recover_events()
             await tw.deliver_pending(self.bot)
-            self.assertEqual(get.call_count, 2)
+            await self.check_now()
             get.assert_called_with(url, allow_redirects=False)
-        self.assertEqual(self.bot.safe_send.await_args.kwargs["embed"].image.url, url)
-        self.register.assert_called_once()
+        self.assert_one_link()
+        self.assertEqual(self.message.edit.await_count, 2)
+        embed = self.message.edit.await_args.kwargs["embed"]
+        self.assertEqual(embed.image.url, url)
+        self.assertFalse(embed.description)
 
-    async def test_slow_invalid_or_oversize_photos_do_not_block_alert(self):
-        url = "https://pbs.twimg.com/media/photo.jpg"
-        webhook(repost(url, url + "?name=small", url + "?name=large"))
-        with patch.object(tw.aiohttp, "ClientSession") as session, patch.object(tw, "MAX_PHOTO_BYTES", 32):
+    async def test_slow_invalid_or_oversize_images_retry_without_resending(self):
+        url = "https://pbs.twimg.com/media/test.png"
+        webhook(quote(url))
+        await tw.deliver_pending(self.bot)
+        with patch.object(tw.aiohttp, "ClientSession") as session:
             get = session.return_value.__aenter__.return_value.get = MagicMock()
-            get.side_effect = [TimeoutError(), image_response(b"html"), image_response()]
+            get.side_effect = [TimeoutError(), image_response()]
+            await self.check_now()
+            self.message.edit.assert_not_awaited()
             await tw.deliver_pending(self.bot)
-        self.bot.safe_send.assert_awaited_once()
-        self.assertEqual(self.bot.safe_send.await_args.kwargs["embed"].image.url, url)
+            await self.check_now()
+            self.assertEqual(get.call_count, 2)
+            get.side_effect = [image_response(b"html"), image_response()]
+            with patch.object(tw, "MAX_PHOTO_BYTES", 32):
+                self.assertIsNone(await tw._photo_file(session.return_value.__aenter__.return_value, url, 1))
+                self.assertIsNone(await tw._photo_file(session.return_value.__aenter__.return_value, url, 1))
+        self.assert_one_link()
+        self.message.edit.assert_awaited_once()
 
-    async def test_no_photo_uses_original_post_link_without_download(self):
+    async def test_missing_gallery_tries_smaller_images_without_removing_working_preview(self):
+        item = quote("https://pbs.twimg.com/media/quote.jpg", "https://pbs.twimg.com/media/second.jpg")
+        webhook(item)
+        await tw.deliver_pending(self.bot)
+        self.message.embeds = [tw.discord.Embed().set_image(url="https://pbs.twimg.com/media/quote.jpg")]
+        with patch.object(tw.aiohttp, "ClientSession") as session:
+            get = session.return_value.__aenter__.return_value.get = MagicMock(side_effect=TimeoutError())
+            await self.check_now()
+            await self.check_now()
+            self.assertTrue(any("name=medium" in c.args[0] for c in get.call_args_list))
+        self.assert_one_link()
+        self.message.edit.assert_not_awaited()
+
+    async def test_deleted_alert_does_not_trigger_a_repost(self):
+        webhook(quote("https://pbs.twimg.com/media/quote.jpg"))
+        await tw.deliver_pending(self.bot)
+        self.channel.fetch_message.side_effect = tw.discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"), "deleted")
+        await self.check_now()
+        await self.check_now()
+        await tw.deliver_pending(self.bot)
+        self.assert_one_link()
+        self.channel.fetch_message.assert_awaited_once()
+
+    async def test_no_photo_uses_monitored_link_without_download(self):
         webhook(repost("https://pbs.twimg.com@other.example/media/test.png"))
         with patch.object(tw.aiohttp, "ClientSession") as session:
             await tw.deliver_pending(self.bot)
+            await self.check_now()
             session.assert_not_called()
-        self.assertTrue(self.bot.safe_send.await_args.kwargs["content"].endswith("\nhttps://x.com/0xRohitz/status/77"))
+        self.channel.fetch_message.assert_not_awaited()
+        self.assert_one_link()
+
+    async def test_legacy_queue_keeps_only_unsent_media(self):
+        with closing(sqlite3.connect(tw.DB)) as db, db:
+            db.execute("CREATE TABLE reposts (tweet TEXT PRIMARY KEY, original TEXT NOT NULL, "
+                       "author TEXT NOT NULL, body TEXT NOT NULL, photos TEXT NOT NULL)")
+            db.execute("CREATE TABLE alerts (tweet TEXT PRIMARY KEY, done INTEGER)")
+            db.executemany("INSERT INTO alerts VALUES (?,?)", [("old", 1), ("pending", 0)])
+            photos = json.dumps(["https://pbs.twimg.com/media/old.png"])
+            for tid in ("old", "pending"):
+                db.execute("INSERT INTO reposts VALUES (?, '77', '0xRohitz', 'Old post', ?)", (tid, photos))
+        with tw._store() as db:
+            rows = db.execute("SELECT tweet,photos FROM preview_jobs").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("pending", photos)])
+
+    def test_gallery_is_bounded_and_deduplicated(self):
+        urls = [f"https://pbs.twimg.com/media/pic_{i}?format=png&name=large" for i in range(5)]
+        item = repost("https://pbs.twimg.com.evil.example/media/fake.jpg", urls[0], *urls)
+        self.assertEqual(tw._preview_urls(item["tweet"]), urls[:4])
 
     async def test_http_chunked_signed_test_and_rejections(self):
         raw = b'{"event": "test"}'

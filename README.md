@@ -53,11 +53,13 @@ For read-only staking support commands and mention replies, see [STAKING_HELP.md
    delay_seconds. An empty event feed alone does not prove an active monitor.
    Remove old proxy/cookie secrets only after verification and only if unused.
 
-Reposts link to the original author and upload up to four photos together.
-Give the bot Attach Files and Embed Links in the alerts channel. If no photo
-can be uploaded, the bot tries an image embed, then the original post link.
-POSTED reports photos as an attachment count, embed, link, or none (regular post).
-Engagement points stay tied to the monitored account's post ID.
+Original posts, quotes and reposts send one monitored X link plus the configured
+role mention and engagement buttons. The bot does not paste tweet text or extra links.
+Give it Embed Links, Read Message History and Attach Files. When TwittrAPI supplies
+media, the bot checks the Discord preview after about six seconds. Missing images
+trigger a same-message gallery upload (up to four photos or video stills), with
+an image embed as a fallback. PREVIEW logs the outcome. No second role ping or
+change to the engagement message ID. Previously delivered messages are not changed.
 
 Manage subscriptions in the provider dashboard, not the retired watch_x,
 unwatch_x, force_check_x or test_watch_x commands. The webhook and recovery

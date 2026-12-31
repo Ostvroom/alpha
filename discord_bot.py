@@ -816,6 +816,7 @@ class BlockBrainBot(commands.Bot):
             event("X-WATCHER", "TWITTRAPI", status="disabled", reason=reason)
         else:
             self.tweet_watcher_task.start()
+            self.tweet_preview_task.start()
             if config.TWITTRAPI_API_KEY:
                 self.tweet_recovery_task.start()
             event("X-WATCHER", "TWITTRAPI", status="configured",
@@ -2831,6 +2832,11 @@ class BlockBrainBot(commands.Bot):
     async def tweet_watcher_task(self):
         if self.is_ready():
             await twittrapi.deliver_pending(self)
+
+    @tasks.loop(seconds=3)
+    async def tweet_preview_task(self):
+        if self.is_ready():
+            await twittrapi.check_pending_preview(self)
 
     @tasks.loop(seconds=60)
     async def tweet_recovery_task(self):
