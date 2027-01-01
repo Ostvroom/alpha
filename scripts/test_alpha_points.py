@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import alpha_ping
+import discord
 import engagement
 import staking_help
 from engagement_commands import EngagementCommands
@@ -70,17 +71,28 @@ class AlphaPointsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["total"], 30)
         self.assertEqual(engagement.get_alpha_breakdown(1, 8)["total"], 3)
 
+    def profile(self, ctx):
+        kwargs = ctx.send.await_args.kwargs
+        self.assertNotIn("embed", kwargs)
+        self.assertEqual(kwargs["allowed_mentions"].to_dict()["parse"], [])
+        view = kwargs["view"]
+        self.assertFalse(view.is_dispatchable())
+        card, = view.to_components()
+        self.assertEqual(card["type"], discord.ComponentType.container.value)
+        return card["components"]
+
     async def test_member_option_and_no_alpha_activity(self):
         target = SimpleNamespace(id=7, mention="<@7>", display_avatar=SimpleNamespace(url="https://example.org/a.png"))
         ctx = SimpleNamespace(guild=SimpleNamespace(id=1), author=target, defer=AsyncMock(), send=AsyncMock())
         cog = EngagementCommands(None)
         self.post(45, 7, "meme")
         await cog.points.callback(cog, ctx)
-        embed = ctx.send.await_args.kwargs["embed"]
-        self.assertEqual(embed.fields[0].value, "**+0**")
-        self.assertIn("Unranked", embed.fields[1].value)
-        self.assertIn("**0 $V3**", embed.fields[2].value)
-        self.assertIn("No Alpha calls", embed.fields[3].value)
+        card = self.profile(ctx)
+        self.assertIn("+0", card[0]["components"][1]["content"])
+        self.assertIn("Unranked", card[0]["components"][1]["content"])
+        self.assertIn("0 $V3 earned", card[2]["content"])
+        self.assertIn("No Alpha calls", card[4]["content"])
+        self.assertNotIn("View best call", str(card))
         self.vote(self.post(46, 7), 8, "cook")
         self.lookup.return_value = {
             "linked": True, "balance": 123456, "balanceLocked": True,
@@ -89,20 +101,20 @@ class AlphaPointsTest(unittest.IsolatedAsyncioTestCase):
         ctx.author = SimpleNamespace(id=8)
         await cog.points.callback(cog, ctx, member=target)
         self.lookup.assert_awaited_with(7)
-        embed = ctx.send.await_args.kwargs["embed"]
-        self.assertEqual(embed.description, "<@7>")
-        self.assertEqual([(f.name, f.value, f.inline) for f in embed.fields[:2]], [
-            ("Alpha Score", "**+1**", True), ("Rank", "**#1**", True),
-        ])
-        self.assertFalse(embed.fields[2].inline)
-        self.assertIn("**200 $V3**", embed.fields[2].value)
-        self.assertIn("**4** credited posts", embed.fields[2].value)
-        self.assertIn("Calls tracked: **1**", embed.fields[3].value)
-        self.assertIn("Approval rate: **100%**", embed.fields[3].value)
-        self.assertIn("This week", embed.fields[4].name)
-        self.assertIn("channels/1/9/46", embed.fields[-1].value)
+        card = self.profile(ctx)
+        self.assertIn("<@7>", card[0]["components"][0]["content"])
+        self.assertRegex(card[0]["components"][1]["content"], r"Alpha Score.*\+1.*Rank.*#1")
+        self.assertEqual(card[0]["accessory"]["media"]["url"], target.display_avatar.url)
+        self.assertIn("200 $V3 earned", card[2]["content"])
+        self.assertIn("**4** credited posts, including historical rewards.", card[2]["content"])
+        self.assertIn("**1** call tracked", card[4]["content"])
+        self.assertIn("**100%** approval", card[4]["content"])
+        self.assertIn("This week", card[5]["content"])
+        self.assertIn("channels/1/9/46", card[6]["components"][0]["url"])
+        self.assertEqual(card[6]["components"][0]["emoji"]["name"], "🔗")
+        self.assertIn("2 positive votes", card[-1]["content"])
         for unrelated in ("Meme", "Chat", "X engagement", "Daily cap", " pts", "Points:", "123456", "123,456", "Locked"):
-            self.assertNotIn(unrelated, str(embed.to_dict()))
+            self.assertNotIn(unrelated, str(card))
 
     async def test_legacy_rewards_without_local_calls_and_no_double_counting(self):
         target = SimpleNamespace(id=7, mention="<@7>", display_avatar=SimpleNamespace(url="https://example.org/a.png"))
@@ -111,18 +123,18 @@ class AlphaPointsTest(unittest.IsolatedAsyncioTestCase):
         self.lookup.return_value = {"linked": True, "alpha": {"verifiedPosts": 12}}
         for _ in range(2):
             await cog.points.callback(cog, ctx)
-            embed = ctx.send.await_args.kwargs["embed"]
-            self.assertIn("**600 $V3**", embed.fields[2].value)
-            self.assertIn("No Alpha calls tracked", embed.fields[3].value)
+            card = self.profile(ctx)
+            self.assertIn("600 $V3 earned", card[2]["content"])
+            self.assertIn("No Alpha calls tracked", card[4]["content"])
         self.assertEqual(engagement.get_total_points(7), 0)
         engagement.queue_staking_score_sync.assert_not_called()
 
     async def test_staking_lookup_does_not_guess_from_local_points(self):
         from engagement_commands import _alpha_rewards
         self.vote(self.post(101, 7), 8, "cook")
-        self.assertIn("**0 $V3**", await _alpha_rewards(7))
+        self.assertIn("0 $V3 earned", await _alpha_rewards(7))
         self.lookup.return_value = {"linked": True, "alpha": {"verifiedPosts": 2, "postRewardsXp": 150}}
-        self.assertIn("**150 $V3**", await _alpha_rewards(7))
+        self.assertIn("150 $V3 earned", await _alpha_rewards(7))
         self.lookup.return_value = {"linked": False}
         self.assertIn("Link Discord", await _alpha_rewards(7))
         for alpha in (None, {}, {"verifiedPosts": -1}, {"verifiedPosts": True}, {"verifiedPosts": "4"}):

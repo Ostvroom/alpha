@@ -74,8 +74,8 @@ async def _alpha_rewards(user_id: int) -> str:
     if type(earned) is not int or earned < 0:
         return unavailable
     return (
-        f"**{earned:,} $V3** earned · **{posts:,}** credited {'post' if posts == 1 else 'posts'}\n"
-        f"Get 2 positive votes from different members to earn {_ALPHA_POST_REWARD} $V3 per Alpha post."
+        f"## 💎 {earned:,} $V3 earned\n"
+        f"**{posts:,}** credited {'post' if posts == 1 else 'posts'}, including historical rewards."
     )
 
 
@@ -154,7 +154,7 @@ class EngagementCommands(commands.Cog, name="Engagement"):
     # ---------------------------------------------------------------- member
     @community_command(name="points", description="Show lifetime Alpha post rewards in $V3, Discord score and rank for you or another member")
     async def points(self, ctx: commands.Context, member: Optional[discord.Member] = None):
-        from alpha_ping import SCORE_COOK, SCORE_SKIP, get_caller_stats, get_weekly_poster_score
+        from alpha_ping import get_caller_stats, get_weekly_poster_score
 
         target = member or ctx.author
         await ctx.defer()
@@ -165,35 +165,44 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         )
         weekly_score, weekly_calls, _ = weekly
         rank = f"#{s['rank']}" if s["rank"] else "Unranked"
-        approval = f"{s['approval']}%" if s["approval"] is not None else "No votes"
-        embed = discord.Embed(
-            title="🏆 Alpha Profile", description=target.mention, color=_COLOR,
-            timestamp=datetime.now(timezone.utc),
-        )
-        embed.set_thumbnail(url=target.display_avatar.url)
-        embed.add_field(name="Alpha Score", value=f"**{s['score']:+d}**")
-        embed.add_field(name="Rank", value=f"**{rank}**")
-        embed.add_field(name="💎 Lifetime Alpha post rewards", value=rewards, inline=False)
-        embed.add_field(
-            name="📊 Discord performance",
-            value=(
-                f"Calls tracked: **{s['calls']}**\n"
-                f"🍳 Cook: **{s['cook']}** · ⏭️ Skip: **{s['skip']}**\n"
-                f"Approval rate: **{approval}**" if s["calls"] else "No Alpha calls tracked in this server."
+        performance = "No Alpha calls tracked in this server."
+        if s["calls"]:
+            approval = f"**{s['approval']}%** approval" if s["approval"] is not None else "No votes yet"
+            performance = (
+                f"**{s['calls']:,}** {'call' if s['calls'] == 1 else 'calls'} tracked  ·  {approval}\n"
+                f"🍳 Cook **{s['cook']:,}**  ·  ⏭️ Skip **{s['skip']:,}**"
+            )
+
+        ui = discord.ui
+        card = ui.Container(
+            ui.Section(
+                f"### 🏆 Alpha Profile  ·  {target.mention}",
+                f"**Alpha Score**  `{s['score']:+d}`  ·  **Rank**  `{rank}`",
+                accessory=ui.Thumbnail(target.display_avatar.url),
             ),
-            inline=False,
-        )
-        embed.add_field(
-            name="📅 This week · since Monday UTC",
-            value=f"Score: **{weekly_score:+d}** · Qualified calls: **{weekly_calls}**",
-            inline=False,
+            ui.Separator(),
+            ui.TextDisplay(rewards),
+            ui.Separator(),
+            ui.TextDisplay(f"### 📊 Discord activity\n{performance}"),
+            ui.TextDisplay(
+                "### 📅 This week\n"
+                f"**{weekly_score:+d}** score  ·  **{weekly_calls:,}** qualified {'call' if weekly_calls == 1 else 'calls'}"
+            ),
+            accent_colour=_COLOR,
         )
         best = s["best"]
         if best:
             url = f"https://discord.com/channels/{ctx.guild.id}/{best['channel_id']}/{best['message_id']}"
-            embed.add_field(name="Best Alpha call", value=f"[View call]({url}) · **{best['call_score']:+d}** score")
-        embed.set_footer(text=f"Alpha only · Score per vote: Cook {SCORE_COOK:+d} · Skip {SCORE_SKIP:+d}")
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            card.add_item(ui.ActionRow(ui.Button(
+                emoji="🔗", label=f"View best call  ·  {best['call_score']:+d} score", url=url,
+            )))
+        card.add_item(ui.Separator())
+        card.add_item(ui.TextDisplay(
+            f"Get **2 positive votes** from different members to earn **{_ALPHA_POST_REWARD} $V3** per Alpha post."
+        ))
+        view = ui.LayoutView(timeout=None)
+        view.add_item(card)
+        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     @community_command(name="engagescore", description="Show your engagement points or another member’s breakdown")
     async def engage_score(self, ctx: commands.Context,
