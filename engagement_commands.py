@@ -1,8 +1,7 @@
 """Discord commands for the engagement points system.
 
-Read-only reporting over the `engagement_events` ledger. Because every total
-is derived from recorded events rather than a bare counter, each number here
-can be broken down into the activity that produced it.
+Read-only reporting over the engagement ledger, Discord votes and staking
+profile. Only the staking site knows which Alpha posts were actually paid.
 """
 from __future__ import annotations
 
@@ -11,10 +10,12 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
+import aiohttp
 import discord
 from discord.ext import commands
 
 import engagement
+import staking_help
 from community_slash import community_command
 from brand_assets import brand_logo_embed_icon
 
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 _BRAND = "VELCOR3"
 _COLOR = 0x00C4FF
+_ALPHA_POST_REWARD = 50
 
 # Friendly labels for the ledger's event_type values.
 _TYPE_LABELS = {
@@ -48,6 +50,33 @@ def _fmt_dt(raw: str) -> str:
         return f"<t:{int(dt.timestamp())}:R>"
     except Exception:
         return raw[:19]
+
+
+async def _alpha_rewards(user_id: int) -> str:
+    """Only expose lifetime Alpha post credits, never the private account balance."""
+    unavailable = "Staking rewards temporarily unavailable. Try again shortly."
+    try:
+        account = await staking_help.fetch_account(user_id)
+    except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError) as exc:
+        logger.warning("[POINTS] Staking lookup unavailable: %s", type(exc).__name__)
+        return unavailable
+    if not account["linked"]:
+        return f"Link Discord on the [staking profile]({staking_help.SITE}/profile) to see rewards."
+    alpha = account.get("alpha")
+    if not isinstance(alpha, dict):
+        return unavailable
+    posts = alpha.get("verifiedPosts")
+    if type(posts) is not int or posts < 0:
+        return unavailable
+    # The signed endpoint returns rewarded_posts, including the historical
+    # backfill. Both that backfill and live credits paid 50 $V3 per post.
+    earned = alpha.get("postRewardsXp", posts * _ALPHA_POST_REWARD)
+    if type(earned) is not int or earned < 0:
+        return unavailable
+    return (
+        f"**{earned:,} $V3** earned · **{posts:,}** credited {'post' if posts == 1 else 'posts'}\n"
+        f"New posts need Good Calls from 2 different members. Eligible holders earn {_ALPHA_POST_REWARD} $V3 per post."
+    )
 
 
 class EngagementCommands(commands.Cog, name="Engagement"):
@@ -123,14 +152,18 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------------------------------------------------------- member
-    @community_command(name="points", description="Show Alpha points, caller score and vote breakdown for you or another member")
+    @community_command(name="points", description="Show lifetime Alpha post rewards in $V3, Discord score and rank for you or another member")
     async def points(self, ctx: commands.Context, member: Optional[discord.Member] = None):
-        from alpha_ping import SCORE_COOK, SCORE_SKIP
+        from alpha_ping import SCORE_COOK, SCORE_SKIP, get_caller_stats, get_weekly_poster_score
 
         target = member or ctx.author
         await ctx.defer()
-        s = await asyncio.to_thread(engagement.get_alpha_breakdown, ctx.guild.id, target.id)
-        points = s["points"]
+        rewards, s, weekly = await asyncio.gather(
+            _alpha_rewards(target.id),
+            asyncio.to_thread(get_caller_stats, ctx.guild.id, target.id, "alpha"),
+            asyncio.to_thread(get_weekly_poster_score, ctx.guild.id, target.id, "alpha"),
+        )
+        weekly_score, weekly_calls, _ = weekly
         rank = f"#{s['rank']}" if s["rank"] else "Unranked"
         approval = f"{s['approval']}%" if s["approval"] is not None else "No votes"
         embed = discord.Embed(
@@ -140,27 +173,19 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         embed.set_thumbnail(url=target.display_avatar.url)
         embed.add_field(name="Alpha Score", value=f"**{s['score']:+d}**")
         embed.add_field(name="Rank", value=f"**{rank}**")
+        embed.add_field(name="💎 Lifetime Alpha post rewards", value=rewards, inline=False)
         embed.add_field(
-            name=f"💎 Alpha Points: {s['total']:,}",
+            name="📊 Discord performance",
             value=(
-                f"Qualified calls: **{points['alpha_call']:+d} pts**\n"
-                f"Votes cast: **{points['vote_cast']:+d} pts**\n"
-                f"Votes received (net): **{points['call_vote_received']:+d} pts**"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="📊 Performance",
-            value=(
-                f"Total calls: **{s['calls']}**\n"
+                f"Calls tracked: **{s['calls']}**\n"
                 f"🍳 Cook: **{s['cook']}** · ⏭️ Skip: **{s['skip']}**\n"
-                f"Approval rate: **{approval}**" if s["calls"] else "No Alpha calls yet."
+                f"Approval rate: **{approval}**" if s["calls"] else "No Alpha calls tracked in this server."
             ),
             inline=False,
         )
         embed.add_field(
             name="📅 This week · since Monday UTC",
-            value=f"Points: **{s['weekly_points']:+d}** · Score: **{s['weekly_score']:+d}** · Qualified calls: **{s['weekly_calls']}**",
+            value=f"Score: **{weekly_score:+d}** · Qualified calls: **{weekly_calls}**",
             inline=False,
         )
         best = s["best"]

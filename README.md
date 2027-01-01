@@ -8,10 +8,16 @@ bot instance and persistent DATA_DIR storage. Never put API keys in Git or Disco
 ## Discord commands
 
 Select a slash command under VELCOR3 in Discord. Use `/help` to browse commands,
-`/ping` for latency, `/points` for Alpha points and caller score in this server,
+`/ping` for latency, `/points` for lifetime Alpha post rewards and Discord caller score,
 `/engagescore` for overall engagement and `/engagelb` for the leaderboard.
 Chat messages are still moderated and tracked, but never run commands.
 
+- `/points` reads the same signed staking profile as `/staking-me` using
+  `DISCORD_SYNC_SECRET`. The site's verified post count includes historical
+  credits. Both historical and new credits pay 50 $V3 each. The command shows
+  lifetime post earnings, not spendable balance, milestone awards or bot
+  engagement points. Score, rank, votes and weekly activity are server stats.
+  A failed lookup never substitutes local points or zero for website rewards.
 - `/alpha`: provide a link, description or image in a configured alpha channel.
   New calls need Good Call votes from two different members before the caller
   receives the Ping Bot posting points and, if eligible, the website's 50 $V3

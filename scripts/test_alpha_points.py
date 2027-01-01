@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import alpha_ping
 import engagement
+import staking_help
 from engagement_commands import EngagementCommands
 
 
@@ -27,6 +28,8 @@ class AlphaPointsTest(unittest.IsolatedAsyncioTestCase):
                        VOTE_CAST_DAILY_CAP=1000).start()
         patch.object(engagement, "queue_staking_score_sync").start()
         patch.object(engagement, "queue_log_entry").start()
+        self.lookup = patch.object(staking_help, "fetch_account", new_callable=AsyncMock).start()
+        self.lookup.return_value = {"linked": True, "alpha": {"verifiedPosts": 0}}
         alpha_ping.init_alpha_tables()
         engagement.init_db()
 
@@ -76,25 +79,57 @@ class AlphaPointsTest(unittest.IsolatedAsyncioTestCase):
         embed = ctx.send.await_args.kwargs["embed"]
         self.assertEqual(embed.fields[0].value, "**+0**")
         self.assertIn("Unranked", embed.fields[1].value)
-        self.assertIn("Alpha Points: 0", embed.fields[2].name)
+        self.assertIn("**0 $V3**", embed.fields[2].value)
         self.assertIn("No Alpha calls", embed.fields[3].value)
         self.vote(self.post(46, 7), 8, "cook")
+        self.lookup.return_value = {
+            "linked": True, "balance": 123456, "balanceLocked": True,
+            "alpha": {"verifiedPosts": 4, "claimedMilestones": [10]},
+        }
         ctx.author = SimpleNamespace(id=8)
         await cog.points.callback(cog, ctx, member=target)
+        self.lookup.assert_awaited_with(7)
         embed = ctx.send.await_args.kwargs["embed"]
         self.assertEqual(embed.description, "<@7>")
         self.assertEqual([(f.name, f.value, f.inline) for f in embed.fields[:2]], [
             ("Alpha Score", "**+1**", True), ("Rank", "**#1**", True),
         ])
         self.assertFalse(embed.fields[2].inline)
-        self.assertIn("Alpha Points: 30", embed.fields[2].name)
-        self.assertIn("Votes received (net): **+5 pts**", embed.fields[2].value)
-        self.assertIn("Total calls: **1**", embed.fields[3].value)
+        self.assertIn("**200 $V3**", embed.fields[2].value)
+        self.assertIn("**4** credited posts", embed.fields[2].value)
+        self.assertIn("Calls tracked: **1**", embed.fields[3].value)
         self.assertIn("Approval rate: **100%**", embed.fields[3].value)
         self.assertIn("This week", embed.fields[4].name)
         self.assertIn("channels/1/9/46", embed.fields[-1].value)
-        for unrelated in ("Meme", "Chat", "X engagement", "Daily cap"):
+        for unrelated in ("Meme", "Chat", "X engagement", "Daily cap", " pts", "Points:", "123456", "123,456", "Locked"):
             self.assertNotIn(unrelated, str(embed.to_dict()))
+
+    async def test_legacy_rewards_without_local_calls_and_no_double_counting(self):
+        target = SimpleNamespace(id=7, mention="<@7>", display_avatar=SimpleNamespace(url="https://example.org/a.png"))
+        ctx = SimpleNamespace(guild=SimpleNamespace(id=1), author=target, defer=AsyncMock(), send=AsyncMock())
+        cog = EngagementCommands(None)
+        self.lookup.return_value = {"linked": True, "alpha": {"verifiedPosts": 12}}
+        for _ in range(2):
+            await cog.points.callback(cog, ctx)
+            embed = ctx.send.await_args.kwargs["embed"]
+            self.assertIn("**600 $V3**", embed.fields[2].value)
+            self.assertIn("No Alpha calls tracked", embed.fields[3].value)
+        self.assertEqual(engagement.get_total_points(7), 0)
+        engagement.queue_staking_score_sync.assert_not_called()
+
+    async def test_staking_lookup_does_not_guess_from_local_points(self):
+        from engagement_commands import _alpha_rewards
+        self.vote(self.post(101, 7), 8, "cook")
+        self.assertIn("**0 $V3**", await _alpha_rewards(7))
+        self.lookup.return_value = {"linked": True, "alpha": {"verifiedPosts": 2, "postRewardsXp": 150}}
+        self.assertIn("**150 $V3**", await _alpha_rewards(7))
+        self.lookup.return_value = {"linked": False}
+        self.assertIn("Link Discord", await _alpha_rewards(7))
+        for alpha in (None, {}, {"verifiedPosts": -1}, {"verifiedPosts": True}, {"verifiedPosts": "4"}):
+            self.lookup.return_value = {"linked": True, "alpha": alpha}
+            self.assertIn("unavailable", await _alpha_rewards(7))
+        self.lookup.side_effect = TimeoutError()
+        self.assertIn("unavailable", await _alpha_rewards(7))
 
     async def test_two_distinct_good_calls_qualify_once(self):
         alpha_ping.save_alpha_post(1, 9, 99, 7, "new call")
