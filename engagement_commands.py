@@ -75,7 +75,7 @@ async def _alpha_rewards(user_id: int) -> str:
         return unavailable
     return (
         f"**{earned:,} $V3** earned · **{posts:,}** credited {'post' if posts == 1 else 'posts'}\n"
-        f"New posts need Good Calls from 2 different members. Eligible holders earn {_ALPHA_POST_REWARD} $V3 per post."
+        f"Get 2 positive votes from different members to earn {_ALPHA_POST_REWARD} $V3 per Alpha post."
     )
 
 
