@@ -74,15 +74,24 @@ class AlphaPointsTest(unittest.IsolatedAsyncioTestCase):
         self.post(45, 7, "meme")
         await cog.points.callback(cog, ctx)
         embed = ctx.send.await_args.kwargs["embed"]
-        self.assertEqual(embed.fields[0].value, "**0**")
-        self.assertIn("Unranked", embed.fields[2].value)
-        self.assertIn("No Alpha calls", embed.fields[4].value)
-        self.post(46, 7)
+        self.assertEqual(embed.fields[0].value, "**+0**")
+        self.assertIn("Unranked", embed.fields[1].value)
+        self.assertIn("Alpha Points: 0", embed.fields[2].name)
+        self.assertIn("No Alpha calls", embed.fields[3].value)
+        self.vote(self.post(46, 7), 8, "cook")
         ctx.author = SimpleNamespace(id=8)
         await cog.points.callback(cog, ctx, member=target)
         embed = ctx.send.await_args.kwargs["embed"]
         self.assertEqual(embed.description, "<@7>")
-        self.assertEqual(embed.fields[0].value, "**25**")
+        self.assertEqual([(f.name, f.value, f.inline) for f in embed.fields[:2]], [
+            ("Alpha Score", "**+1**", True), ("Rank", "**#1**", True),
+        ])
+        self.assertFalse(embed.fields[2].inline)
+        self.assertIn("Alpha Points: 30", embed.fields[2].name)
+        self.assertIn("Votes received (net): **+5 pts**", embed.fields[2].value)
+        self.assertIn("Total calls: **1**", embed.fields[3].value)
+        self.assertIn("Approval rate: **100%**", embed.fields[3].value)
+        self.assertIn("This week", embed.fields[4].name)
         self.assertIn("channels/1/9/46", embed.fields[-1].value)
         for unrelated in ("Meme", "Chat", "X engagement", "Daily cap"):
             self.assertNotIn(unrelated, str(embed.to_dict()))

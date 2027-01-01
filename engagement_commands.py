@@ -134,32 +134,32 @@ class EngagementCommands(commands.Cog, name="Engagement"):
         rank = f"#{s['rank']}" if s["rank"] else "Unranked"
         approval = f"{s['approval']}%" if s["approval"] is not None else "No votes"
         embed = discord.Embed(
-            title="Alpha points & score", description=target.mention, color=_COLOR,
+            title="🏆 Alpha Profile", description=target.mention, color=_COLOR,
             timestamp=datetime.now(timezone.utc),
         )
         embed.set_thumbnail(url=target.display_avatar.url)
-        embed.add_field(name="Alpha points", value=f"**{s['total']:,}**")
-        embed.add_field(name="Vote Score", value=f"**{s['score']:+d}**")
-        embed.add_field(name="Caller rank", value=f"**{rank}**")
+        embed.add_field(name="Alpha Score", value=f"**{s['score']:+d}**")
+        embed.add_field(name="Rank", value=f"**{rank}**")
         embed.add_field(
-            name="Points breakdown",
+            name=f"💎 Alpha Points: {s['total']:,}",
             value=(
-                f"Qualified calls: **{points['alpha_call']:+d}**\n"
-                f"Votes cast: **{points['vote_cast']:+d}**\n"
-                f"Votes received (net): **{points['call_vote_received']:+d}**"
+                f"Qualified calls: **{points['alpha_call']:+d} pts**\n"
+                f"Votes cast: **{points['vote_cast']:+d} pts**\n"
+                f"Votes received (net): **{points['call_vote_received']:+d} pts**"
             ),
             inline=False,
         )
         embed.add_field(
-            name=f"Caller performance · {s['calls']} {'call' if s['calls'] == 1 else 'calls'}",
+            name="📊 Performance",
             value=(
-                f"🍳 Cook: **{s['cook']}** · ⏭️ Skip: **{s['skip']}** · Approval: **{approval}**\n"
-                f"Average score per call: **{s['average']:+.1f}**" if s["calls"] else "No Alpha calls yet."
+                f"Total calls: **{s['calls']}**\n"
+                f"🍳 Cook: **{s['cook']}** · ⏭️ Skip: **{s['skip']}**\n"
+                f"Approval rate: **{approval}**" if s["calls"] else "No Alpha calls yet."
             ),
             inline=False,
         )
         embed.add_field(
-            name="This week · since Monday UTC",
+            name="📅 This week · since Monday UTC",
             value=f"Points: **{s['weekly_points']:+d}** · Score: **{s['weekly_score']:+d}** · Qualified calls: **{s['weekly_calls']}**",
             inline=False,
         )
